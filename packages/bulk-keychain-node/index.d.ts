@@ -50,6 +50,8 @@ export interface LeverageSetting {
 }
 export interface LiquidatorInstrumentInput {
   symbol: string
+  executionMode?: "normal" | "paused" | "dump"
+  dumpRetrySecs?: number
   maxExposure: number
   reserve: number
   rfactor: number
@@ -59,6 +61,7 @@ export interface LiquidatorInstrumentInput {
   maxSweepBps: number
   maxAdlNotional: number
   maxAdlPercent: number
+  applyReserve?: boolean
 }
 export interface LiquidatorConfigInput {
   crossExposure: number
@@ -66,6 +69,7 @@ export interface LiquidatorConfigInput {
   toxicity: number
   urgencySizeFraction: number
   sweepSds: number
+  priceToSweep?: boolean
   instruments: Array<LiquidatorInstrumentInput>
 }
 export interface OraclePriceInput {

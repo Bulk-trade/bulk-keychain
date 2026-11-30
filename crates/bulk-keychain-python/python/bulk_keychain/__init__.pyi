@@ -21,6 +21,8 @@ class BuilderCodeInput(TypedDict):
 
 class LiquidatorInstrumentConfig(TypedDict):
     symbol: str
+    execution_mode: NotRequired[Literal["normal", "paused", "dump"]]
+    dump_retry_secs: NotRequired[int]
     max_exposure: NotRequired[float]
     reserve: NotRequired[float]
     rfactor: NotRequired[float]
@@ -30,6 +32,7 @@ class LiquidatorInstrumentConfig(TypedDict):
     max_sweep_bps: NotRequired[float]
     max_adl_notional: NotRequired[float]
     max_adl_percent: NotRequired[float]
+    apply_reserve: NotRequired[bool]
 
 class LiquidatorConfig(TypedDict):
     cross_exposure: NotRequired[float]
@@ -37,6 +40,7 @@ class LiquidatorConfig(TypedDict):
     toxicity: NotRequired[float]
     urgency_size_fraction: NotRequired[float]
     sweep_sds: NotRequired[float]
+    price_to_sweep: NotRequired[bool]
     instruments: NotRequired[list[LiquidatorInstrumentConfig]]
 
 class OrderItem(TypedDict):

@@ -477,7 +477,7 @@ impl NativeSigner {
     ) -> Result<SignedTransactionOutput> {
         let signed = self
             .inner
-            .sign_update_liquidator_config(config.into(), parse_optional_nonce(nonce)?)
+            .sign_update_liquidator_config(config.try_into()?, parse_optional_nonce(nonce)?)
             .map_err(|e| Error::from_reason(e.to_string()))?;
 
         Ok(signed.into())
@@ -765,6 +765,9 @@ pub struct LeverageSetting {
 #[derive(Debug)]
 pub struct LiquidatorInstrumentInput {
     pub symbol: String,
+    #[napi(ts_type = "\"normal\" | \"paused\" | \"dump\"")]
+    pub execution_mode: Option<String>,
+    pub dump_retry_secs: Option<f64>,
     pub max_exposure: f64,
     pub reserve: f64,
     pub rfactor: f64,
@@ -774,6 +777,7 @@ pub struct LiquidatorInstrumentInput {
     pub max_sweep_bps: f64,
     pub max_adl_notional: f64,
     pub max_adl_percent: f64,
+    pub apply_reserve: Option<bool>,
 }
 
 #[napi(object)]
@@ -784,38 +788,64 @@ pub struct LiquidatorConfigInput {
     pub toxicity: f64,
     pub urgency_size_fraction: f64,
     pub sweep_sds: f64,
+    pub price_to_sweep: Option<bool>,
     pub instruments: Vec<LiquidatorInstrumentInput>,
 }
 
-impl From<LiquidatorConfigInput> for LiquidatorConfig {
-    fn from(input: LiquidatorConfigInput) -> Self {
-        Self {
+impl TryFrom<LiquidatorConfigInput> for LiquidatorConfig {
+    type Error = Error;
+
+    fn try_from(input: LiquidatorConfigInput) -> Result<Self> {
+        Ok(Self {
             cross_exposure: input.cross_exposure,
             scoring_skew: input.scoring_skew,
             toxicity: input.toxicity,
             urgency_size_fraction: input.urgency_size_fraction,
             sweep_sds: input.sweep_sds,
+            price_to_sweep: input.price_to_sweep.unwrap_or_default(),
             instruments: input
                 .instruments
                 .into_iter()
-                .map(|i| LiquidatorInstrumentConfig {
-                    symbol: i.symbol,
-                    max_exposure: i.max_exposure,
-                    reserve: i.reserve,
-                    rfactor: i.rfactor,
-                    volume_percent: i.volume_percent,
-                    volume_min: i.volume_min,
-                    volume_rampup: if i.volume_rampup > 0.0 {
-                        i.volume_rampup as u64
-                    } else {
-                        0
-                    },
-                    max_sweep_bps: i.max_sweep_bps,
-                    max_adl_notional: i.max_adl_notional,
-                    max_adl_percent: i.max_adl_percent,
+                .map(|i| {
+                    let execution_mode = i
+                        .execution_mode
+                        .as_deref()
+                        .map(str::parse)
+                        .transpose()
+                        .map_err(Error::from_reason)?
+                        .unwrap_or_default();
+                    let dump_retry_secs = i
+                        .dump_retry_secs
+                        .unwrap_or(LiquidatorInstrumentConfig::DEFAULT_DUMP_RETRY_SECS as f64);
+                    if !(0.0..=9_007_199_254_740_991.0).contains(&dump_retry_secs)
+                        || dump_retry_secs.fract() != 0.0
+                    {
+                        return Err(Error::from_reason(
+                            "dumpRetrySecs must be an unsigned safe integer",
+                        ));
+                    }
+                    Ok(LiquidatorInstrumentConfig {
+                        symbol: i.symbol,
+                        execution_mode,
+                        dump_retry_secs: dump_retry_secs as u64,
+                        max_exposure: i.max_exposure,
+                        reserve: i.reserve,
+                        rfactor: i.rfactor,
+                        volume_percent: i.volume_percent,
+                        volume_min: i.volume_min,
+                        volume_rampup: if i.volume_rampup > 0.0 {
+                            i.volume_rampup as u64
+                        } else {
+                            0
+                        },
+                        max_sweep_bps: i.max_sweep_bps,
+                        max_adl_notional: i.max_adl_notional,
+                        max_adl_percent: i.max_adl_percent,
+                        apply_reserve: i.apply_reserve.unwrap_or_default(),
+                    })
                 })
-                .collect(),
-        }
+                .collect::<Result<Vec<_>>>()?,
+        })
     }
 }
 
@@ -1436,7 +1466,7 @@ pub fn prepare_update_liquidator_config(
     let nonce = parse_optional_nonce(options.nonce)?;
 
     let prepared = core_prepare_update_liquidator_config(
-        config.into(),
+        config.try_into()?,
         signature_domain,
         &account,
         signer.as_ref(),

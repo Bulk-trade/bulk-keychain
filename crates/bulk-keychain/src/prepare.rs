@@ -807,9 +807,7 @@ fn action_to_json(action: &Action) -> Result<Vec<serde_json::Value>> {
                 "to": action.to.to_base58()
             }
         })]),
-        Action::UpdateLiquidatorConfig(config) => {
-            Ok(vec![json!({ "liq": liquidator_config_to_json(config) })])
-        }
+        Action::UpdateLiquidatorConfig(config) => Ok(vec![json!({ "liq": config })]),
     }
 }
 
@@ -1049,6 +1047,7 @@ mod tests {
                 max_sweep_bps: 100.0,
                 max_adl_notional: 0.0,
                 max_adl_percent: 0.0,
+                ..Default::default()
             },
         );
         let prepared = prepare_update_liquidator_config(
@@ -1063,7 +1062,11 @@ mod tests {
         let liq = prepared.actions[0]["liq"].as_object().unwrap();
         assert_eq!(liq["urgency_size_fraction"], 0.25);
         assert_eq!(liq["sweep_sds"], 2.0);
+        assert_eq!(liq["price_to_sweep"], false);
         let instrument = liq["instruments"][0].as_object().unwrap();
+        assert_eq!(instrument["execution_mode"], "normal");
+        assert_eq!(instrument["dump_retry_secs"], 60);
+        assert_eq!(instrument["apply_reserve"], false);
         for field in [
             "max_exposure",
             "reserve",
@@ -1079,7 +1082,6 @@ mod tests {
         }
         assert!(!instrument.contains_key("premium_min"));
         assert!(!instrument.contains_key("fee"));
-        assert!(!liq.contains_key("price_to_sweep"));
     }
 
     #[test]

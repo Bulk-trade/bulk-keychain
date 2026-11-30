@@ -653,6 +653,21 @@ fn parse_liquidator_config(obj: &Bound<'_, PyAny>) -> PyResult<LiquidatorConfig>
                         .get_item("symbol")?
                         .ok_or_else(|| PyValueError::new_err("Missing 'symbol'"))?
                         .extract()?,
+                    execution_mode: inst
+                        .get_item("execution_mode")?
+                        .map(|value| {
+                            value
+                                .extract::<String>()?
+                                .parse()
+                                .map_err(PyValueError::new_err)
+                        })
+                        .transpose()?
+                        .unwrap_or_default(),
+                    dump_retry_secs: inst
+                        .get_item("dump_retry_secs")?
+                        .map(|value| value.extract())
+                        .transpose()?
+                        .unwrap_or(LiquidatorInstrumentConfig::DEFAULT_DUMP_RETRY_SECS),
                     max_exposure: f64_field(inst, "max_exposure")?,
                     reserve: f64_field(inst, "reserve")?,
                     rfactor: f64_field(inst, "rfactor")?,
@@ -662,6 +677,11 @@ fn parse_liquidator_config(obj: &Bound<'_, PyAny>) -> PyResult<LiquidatorConfig>
                     max_sweep_bps: f64_field(inst, "max_sweep_bps")?,
                     max_adl_notional: f64_field(inst, "max_adl_notional")?,
                     max_adl_percent: f64_field(inst, "max_adl_percent")?,
+                    apply_reserve: inst
+                        .get_item("apply_reserve")?
+                        .map(|value| value.extract())
+                        .transpose()?
+                        .unwrap_or_default(),
                 })
             })
             .collect::<PyResult<Vec<_>>>()?,
@@ -674,6 +694,11 @@ fn parse_liquidator_config(obj: &Bound<'_, PyAny>) -> PyResult<LiquidatorConfig>
         toxicity: f64_field(dict, "toxicity")?,
         urgency_size_fraction: f64_field(dict, "urgency_size_fraction")?,
         sweep_sds: f64_field(dict, "sweep_sds")?,
+        price_to_sweep: dict
+            .get_item("price_to_sweep")?
+            .map(|value| value.extract())
+            .transpose()?
+            .unwrap_or_default(),
         instruments,
     })
 }

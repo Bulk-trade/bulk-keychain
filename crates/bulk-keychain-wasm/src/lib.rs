@@ -13,12 +13,12 @@ use bulk_keychain::{
     prepare_update_multisig_policy, prepare_user_settings, prepare_withdraw,
     prepare_withdraw_lock_recover, Action, AgentWallet, Cancel, CancelAll, Commission,
     CreateMultisig, CreateSubAccount, Faucet, Hash, Keypair, LiquidatorConfig,
-    LiquidatorInstrumentConfig, Modify, MultisigApprove, MultisigCancel, MultisigExecute,
-    MultisigPropose, MultisigReject, NonceManager, NonceStrategy, OnFill, OraclePrice, Order,
-    OrderItem, OrderType, PreparedMessage, Pubkey, PythOraclePrice, RangeOco, RenameSubAccount,
-    SignatureDomain, Signer, Stop, TakeProfit, TimeInForce, TrailingStop, Transfer, TransferKind,
-    TriggerBasket, UpdateMultisigPolicy, UserSettings, WhitelistFaucet, Withdraw,
-    WithdrawLockRecover,
+    LiquidatorExecutionMode, LiquidatorInstrumentConfig, Modify, MultisigApprove, MultisigCancel,
+    MultisigExecute, MultisigPropose, MultisigReject, NonceManager, NonceStrategy, OnFill,
+    OraclePrice, Order, OrderItem, OrderType, PreparedMessage, Pubkey, PythOraclePrice, RangeOco,
+    RenameSubAccount, SignatureDomain, Signer, Stop, TakeProfit, TimeInForce, TrailingStop,
+    Transfer, TransferKind, TriggerBasket, UpdateMultisigPolicy, UserSettings, WhitelistFaucet,
+    Withdraw, WithdrawLockRecover,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -949,6 +949,10 @@ struct UserSettingsInput {
 #[derive(Debug, Deserialize)]
 struct LiquidatorInstrumentInput {
     symbol: String,
+    #[serde(default, alias = "executionMode")]
+    execution_mode: LiquidatorExecutionMode,
+    #[serde(default, alias = "dumpRetrySecs")]
+    dump_retry_secs: Option<u64>,
     #[serde(default, alias = "maxExposure")]
     max_exposure: f64,
     #[serde(default)]
@@ -967,6 +971,8 @@ struct LiquidatorInstrumentInput {
     max_adl_notional: f64,
     #[serde(default, alias = "maxAdlPercent")]
     max_adl_percent: f64,
+    #[serde(default, alias = "applyReserve")]
+    apply_reserve: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -981,6 +987,8 @@ struct LiquidatorConfigInput {
     urgency_size_fraction: f64,
     #[serde(default, alias = "sweepSds")]
     sweep_sds: f64,
+    #[serde(default, alias = "priceToSweep")]
+    price_to_sweep: bool,
     #[serde(default)]
     instruments: Vec<LiquidatorInstrumentInput>,
 }
@@ -993,11 +1001,16 @@ impl From<LiquidatorConfigInput> for LiquidatorConfig {
             toxicity: input.toxicity,
             urgency_size_fraction: input.urgency_size_fraction,
             sweep_sds: input.sweep_sds,
+            price_to_sweep: input.price_to_sweep,
             instruments: input
                 .instruments
                 .into_iter()
                 .map(|i| LiquidatorInstrumentConfig {
                     symbol: i.symbol,
+                    execution_mode: i.execution_mode,
+                    dump_retry_secs: i
+                        .dump_retry_secs
+                        .unwrap_or(LiquidatorInstrumentConfig::DEFAULT_DUMP_RETRY_SECS),
                     max_exposure: i.max_exposure,
                     reserve: i.reserve,
                     rfactor: i.rfactor,
@@ -1007,6 +1020,7 @@ impl From<LiquidatorConfigInput> for LiquidatorConfig {
                     max_sweep_bps: i.max_sweep_bps,
                     max_adl_notional: i.max_adl_notional,
                     max_adl_percent: i.max_adl_percent,
+                    apply_reserve: i.apply_reserve,
                 })
                 .collect(),
         }

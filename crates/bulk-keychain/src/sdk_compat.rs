@@ -651,30 +651,6 @@ struct TxRevokeCommissionFee {
 }
 
 #[derive(Clone, Debug, Serialize)]
-struct TxLiquidatorInstrumentConfig {
-    symbol: String,
-    max_exposure: f64,
-    reserve: f64,
-    rfactor: f64,
-    volume_percent: f64,
-    volume_min: f64,
-    volume_rampup: u64,
-    max_sweep_bps: f64,
-    max_adl_notional: f64,
-    max_adl_percent: f64,
-}
-
-#[derive(Clone, Debug, Serialize)]
-struct TxLiquidatorConfig {
-    cross_exposure: f64,
-    scoring_skew: f64,
-    toxicity: f64,
-    urgency_size_fraction: f64,
-    sweep_sds: f64,
-    instruments: Vec<TxLiquidatorInstrumentConfig>,
-}
-
-#[derive(Clone, Debug, Serialize)]
 enum TxAction {
     MarketOrder(TxMarketOrder),
     LimitOrder(TxLimitOrder),
@@ -744,7 +720,7 @@ enum TxAction {
     #[allow(dead_code)]
     Reserved42,
     #[serde(rename = "liq")]
-    UpdateLiquidatorConfig(TxLiquidatorConfig),
+    UpdateLiquidatorConfig(LiquidatorConfig),
     #[allow(dead_code)]
     Reserved44,
     #[allow(dead_code)]
@@ -1056,29 +1032,7 @@ fn action_to_tx_actions(action: &Action) -> Result<Vec<TxAction>> {
             })])
         }
         Action::UpdateLiquidatorConfig(config) => {
-            Ok(vec![TxAction::UpdateLiquidatorConfig(TxLiquidatorConfig {
-                cross_exposure: config.cross_exposure,
-                scoring_skew: config.scoring_skew,
-                toxicity: config.toxicity,
-                urgency_size_fraction: config.urgency_size_fraction,
-                sweep_sds: config.sweep_sds,
-                instruments: config
-                    .sorted_instruments()
-                    .into_iter()
-                    .map(|i| TxLiquidatorInstrumentConfig {
-                        symbol: i.symbol.clone(),
-                        max_exposure: i.max_exposure,
-                        reserve: i.reserve,
-                        rfactor: i.rfactor,
-                        volume_percent: i.volume_percent,
-                        volume_min: i.volume_min,
-                        volume_rampup: i.volume_rampup,
-                        max_sweep_bps: i.max_sweep_bps,
-                        max_adl_notional: i.max_adl_notional,
-                        max_adl_percent: i.max_adl_percent,
-                    })
-                    .collect(),
-            })])
+            Ok(vec![TxAction::UpdateLiquidatorConfig(config.clone())])
         }
     }
 }
@@ -1361,10 +1315,19 @@ mod tests {
             max_sweep_bps: 100.0,
             max_adl_notional: 0.0,
             max_adl_percent: 0.0,
+            ..Default::default()
         };
-        LiquidatorConfig::new(15e6, 0.5, 0.0, 0.25, 2.0)
-            .with_instrument(inst("BTC-USD", 10e6))
-            .with_instrument(inst("ETH-USD", 5e6))
+        LiquidatorConfig {
+            price_to_sweep: true,
+            ..LiquidatorConfig::new(15e6, 0.5, 0.0, 0.25, 2.0)
+        }
+        .with_instrument(LiquidatorInstrumentConfig {
+            execution_mode: LiquidatorExecutionMode::Dump,
+            dump_retry_secs: 90,
+            apply_reserve: true,
+            ..inst("BTC-USD", 10e6)
+        })
+        .with_instrument(inst("ETH-USD", 5e6))
     }
 
     #[test]
@@ -1487,7 +1450,7 @@ mod tests {
         serialize_for_sdk_signing(&action, SignatureDomain::Devnet, 42, &account, &mut out)
             .unwrap();
 
-        assert_eq!(out.len(), 279);
+        assert_eq!(out.len(), 306);
 
         let f64_at = |o: usize| f64::from_le_bytes(out[o..o + 8].try_into().unwrap());
         let u64_at = |o: usize| u64::from_le_bytes(out[o..o + 8].try_into().unwrap());
@@ -1499,26 +1462,33 @@ mod tests {
         assert_eq!(f64_at(32), 0.0);
         assert_eq!(f64_at(40), 0.25);
         assert_eq!(f64_at(48), 2.0);
-        assert_eq!(u64_at(56), 2);
+        assert_eq!(out[56], 1);
+        assert_eq!(u64_at(57), 2);
 
-        assert_eq!(u64_at(64), 7);
-        assert_eq!(&out[72..79], b"BTC-USD");
-        assert_eq!(f64_at(79), 10e6);
-        assert_eq!(f64_at(87), 50.0);
-        assert_eq!(f64_at(95), 0.25);
-        assert_eq!(f64_at(103), 5.0);
-        assert_eq!(f64_at(111), 1.0);
-        assert_eq!(u64_at(119), 0);
-        assert_eq!(f64_at(127), 100.0);
-        assert_eq!(f64_at(135), 0.0);
-        assert_eq!(f64_at(143), 0.0);
+        assert_eq!(u64_at(65), 7);
+        assert_eq!(&out[73..80], b"BTC-USD");
+        assert_eq!(u32::from_le_bytes(out[80..84].try_into().unwrap()), 2);
+        assert_eq!(u64_at(84), 90);
+        assert_eq!(f64_at(92), 10e6);
+        assert_eq!(f64_at(100), 50.0);
+        assert_eq!(f64_at(108), 0.25);
+        assert_eq!(f64_at(116), 5.0);
+        assert_eq!(f64_at(124), 1.0);
+        assert_eq!(u64_at(132), 0);
+        assert_eq!(f64_at(140), 100.0);
+        assert_eq!(f64_at(148), 0.0);
+        assert_eq!(f64_at(156), 0.0);
+        assert_eq!(out[164], 1);
 
-        assert_eq!(&out[159..166], b"ETH-USD");
-        assert_eq!(f64_at(166), 5e6);
+        assert_eq!(&out[173..180], b"ETH-USD");
+        assert_eq!(u32::from_le_bytes(out[180..184].try_into().unwrap()), 0);
+        assert_eq!(u64_at(184), 60);
+        assert_eq!(f64_at(192), 5e6);
+        assert_eq!(out[264], 0);
 
-        assert_eq!(u64_at(238), 42);
-        assert_eq!(&out[246..278], account.as_bytes());
-        assert_eq!(out[278], SignatureDomain::Devnet as u8);
+        assert_eq!(u64_at(265), 42);
+        assert_eq!(&out[273..305], account.as_bytes());
+        assert_eq!(out[305], SignatureDomain::Devnet as u8);
     }
 
     #[test]
@@ -1536,7 +1506,7 @@ mod tests {
 
         assert_eq!(
             signed.signature,
-            "zGSdhf6TcaNhXEvHJLYoECz6Suat8cXy3A4kQVvA3KYXe6cyFzkh4mSK9coKs1799KXF5UCQFs6CT1M1acQ3nbT"
+            "78nd5fyUJxv1HmLwtR2sDXz2y57KVZ8EsmaayDqQSCkJbqQd8z4B1SKvGrj94dCB5hCpUSUkR1T7DTGrm2jxT5c"
         );
     }
 

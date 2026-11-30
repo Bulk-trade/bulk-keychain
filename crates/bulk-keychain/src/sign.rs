@@ -834,9 +834,7 @@ impl Signer {
                     "to": action.to.to_base58()
                 }
             })]),
-            Action::UpdateLiquidatorConfig(config) => {
-                Ok(vec![json!({ "liq": liquidator_config_to_json(config) })])
-            }
+            Action::UpdateLiquidatorConfig(config) => Ok(vec![json!({ "liq": config })]),
         }
     }
 }

@@ -804,10 +804,35 @@ pub type RevokeBuilderCode = RevokeCommissionFee;
 // Liquidator Config
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiquidatorExecutionMode {
+    #[default]
+    Normal,
+    Paused,
+    Dump,
+}
+
+impl std::str::FromStr for LiquidatorExecutionMode {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "normal" => Ok(Self::Normal),
+            "paused" => Ok(Self::Paused),
+            "dump" => Ok(Self::Dump),
+            _ => Err("execution mode must be normal, paused, or dump"),
+        }
+    }
+}
+
 /// Per-instrument liquidator limits
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LiquidatorInstrumentConfig {
     pub symbol: String,
+    pub execution_mode: LiquidatorExecutionMode,
+    /// Base delay between dump slices in seconds.
+    pub dump_retry_secs: u64,
     pub max_exposure: f64,
     pub reserve: f64,
     pub rfactor: f64,
@@ -817,9 +842,13 @@ pub struct LiquidatorInstrumentConfig {
     pub max_sweep_bps: f64,
     pub max_adl_notional: f64,
     pub max_adl_percent: f64,
+    /// Include the residual liquidation reserve in maintenance margin.
+    pub apply_reserve: bool,
 }
 
 impl LiquidatorInstrumentConfig {
+    pub const DEFAULT_DUMP_RETRY_SECS: u64 = 60;
+
     /// Create an instrument config with every limit zeroed
     pub fn new(symbol: impl Into<String>) -> Self {
         Self {
@@ -829,8 +858,28 @@ impl LiquidatorInstrumentConfig {
     }
 }
 
-/// Update the signing account's liquidator configuration
-#[derive(Debug, Clone, PartialEq, Default)]
+impl Default for LiquidatorInstrumentConfig {
+    fn default() -> Self {
+        Self {
+            symbol: String::new(),
+            execution_mode: LiquidatorExecutionMode::default(),
+            dump_retry_secs: Self::DEFAULT_DUMP_RETRY_SECS,
+            max_exposure: 0.0,
+            reserve: 0.0,
+            rfactor: 0.0,
+            volume_percent: 0.0,
+            volume_min: 0.0,
+            volume_rampup: 0,
+            max_sweep_bps: 0.0,
+            max_adl_notional: 0.0,
+            max_adl_percent: 0.0,
+            apply_reserve: false,
+        }
+    }
+}
+
+/// Update the signing account's liquidator configuration in SDK wire field order.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct LiquidatorConfig {
     pub cross_exposure: f64,
     pub scoring_skew: f64,
@@ -838,6 +887,9 @@ pub struct LiquidatorConfig {
     pub toxicity: f64,
     pub urgency_size_fraction: f64,
     pub sweep_sds: f64,
+    /// Include sweep impact in liquidation equity and maintenance margin.
+    pub price_to_sweep: bool,
+    #[serde(serialize_with = "serialize_liquidator_instruments")]
     pub instruments: Vec<LiquidatorInstrumentConfig>,
 }
 
@@ -856,6 +908,7 @@ impl LiquidatorConfig {
             toxicity,
             urgency_size_fraction,
             sweep_sds,
+            price_to_sweep: false,
             instruments: Vec::new(),
         }
     }
@@ -869,41 +922,23 @@ impl LiquidatorConfig {
 
     /// Instruments in canonical (sorted-symbol) wire order
     pub fn sorted_instruments(&self) -> Vec<&LiquidatorInstrumentConfig> {
-        let mut sorted: Vec<_> = self.instruments.iter().collect();
-        sorted.sort_by(|a, b| a.symbol.cmp(&b.symbol));
-        sorted
+        sorted_liquidator_instruments(&self.instruments)
     }
 }
 
-/// Build the `liq` action body, with instruments in signed-byte order
-pub(crate) fn liquidator_config_to_json(config: &LiquidatorConfig) -> serde_json::Value {
-    let instruments: Vec<_> = config
-        .sorted_instruments()
-        .into_iter()
-        .map(|i| {
-            serde_json::json!({
-                "symbol": i.symbol,
-                "max_exposure": i.max_exposure,
-                "reserve": i.reserve,
-                "rfactor": i.rfactor,
-                "volume_percent": i.volume_percent,
-                "volume_min": i.volume_min,
-                "volume_rampup": i.volume_rampup,
-                "max_sweep_bps": i.max_sweep_bps,
-                "max_adl_notional": i.max_adl_notional,
-                "max_adl_percent": i.max_adl_percent,
-            })
-        })
-        .collect();
+fn sorted_liquidator_instruments(
+    instruments: &[LiquidatorInstrumentConfig],
+) -> Vec<&LiquidatorInstrumentConfig> {
+    let mut sorted: Vec<_> = instruments.iter().collect();
+    sorted.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+    sorted
+}
 
-    serde_json::json!({
-        "cross_exposure": config.cross_exposure,
-        "scoring_skew": config.scoring_skew,
-        "toxicity": config.toxicity,
-        "urgency_size_fraction": config.urgency_size_fraction,
-        "sweep_sds": config.sweep_sds,
-        "instruments": instruments,
-    })
+fn serialize_liquidator_instruments<S: Serializer>(
+    instruments: &[LiquidatorInstrumentConfig],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    sorted_liquidator_instruments(instruments).serialize(serializer)
 }
 
 // ============================================================================
