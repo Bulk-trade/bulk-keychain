@@ -485,7 +485,7 @@ pub fn prepare_all(
         return Ok(vec![]);
     }
 
-    let base = base_nonce.unwrap_or_else(crate::nonce::current_timestamp_nanos);
+    let base = crate::nonce::batch_base_nonce(base_nonce, items.len())?;
     let signer_pubkey = signer.unwrap_or(account);
 
     if items.len() < PARALLEL_THRESHOLD {

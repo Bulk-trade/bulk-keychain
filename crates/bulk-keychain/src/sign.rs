@@ -187,7 +187,7 @@ impl Signer {
             return Ok(vec![]);
         }
 
-        let base = base_nonce.unwrap_or_else(crate::nonce::current_timestamp_nanos);
+        let base = crate::nonce::batch_base_nonce(base_nonce, items.len())?;
         if items.len() < PARALLEL_THRESHOLD {
             items
                 .into_iter()
@@ -558,7 +558,7 @@ impl Signer {
             return Ok(vec![]);
         }
 
-        let base = base_nonce.unwrap_or_else(crate::nonce::current_timestamp_nanos);
+        let base = crate::nonce::batch_base_nonce(base_nonce, order_batches.len())?;
         if order_batches.len() < PARALLEL_THRESHOLD {
             order_batches
                 .into_iter()

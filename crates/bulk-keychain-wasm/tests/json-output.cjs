@@ -53,6 +53,42 @@ test('inline onFill survives direct signing and batch preparation', () => {
   assert.throws(() => signer.sign({...stop,onFill:onFill.onFill}, nonce), /market or limit/);
 });
 
+test('automatic nonce ranges stay disjoint within one clock tick', () => {
+  const options = {signatureDomain:'devnet',account:key.pubkey};
+  const highFrequency = w.WasmSigner.withNonceManager(key, 'highFrequency', 'devnet');
+  const dateNow = Date.now;
+  const tick = dateNow();
+  Date.now = () => tick;
+  try {
+    const transactions = [
+      ...w.prepareAll([order, market], options),
+      w.prepareOrder(order, options),
+      ...signer.signAll([order, market]),
+      signer.sign(order),
+      ...highFrequency.signOrdersBatch([[order], [market]]),
+      highFrequency.sign(order),
+      ...w.WasmSigner.withNonceManager(key, 'counter', 'devnet').signAll([order, market]),
+    ];
+    const start = BigInt(transactions[0].nonce);
+    assert.deepEqual(
+      transactions.map(tx => BigInt(tx.nonce)),
+      transactions.map((_, index) => start + BigInt(index)),
+    );
+  } finally {
+    Date.now = dateNow;
+  }
+});
+
+test('explicit batch nonces are checked without advancing the counter', () => {
+  const counter = w.WasmSigner.withNonceManager(key, 'counter', 'devnet');
+  const options = {signatureDomain:'devnet',account:key.pubkey,nonce:'18446744073709551615'};
+  assert.equal(counter.sign(order).nonce, '0');
+  assert.throws(() => counter.signAll([order, market], options.nonce), /nonce range exceeds u64/);
+  assert.throws(() => w.prepareAll([order, market], options), /nonce range exceeds u64/);
+  assert.equal(counter.signAll([order], options.nonce)[0].nonce, options.nonce);
+  assert.equal(counter.sign(order).nonce, '1');
+});
+
 test('typed Solana instruction byte arrays and account objects stay unchanged', () => {
   const instruction = w.buildDepositInstruction(key.pubkey, '9007199254740993');
   assert.ok(Array.isArray(instruction.data));
