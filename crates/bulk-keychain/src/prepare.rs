@@ -553,27 +553,16 @@ fn prepare_single_item(
     })
 }
 
-/// Finalize after verifying the named signer's signature and account/nonce suffix.
-///
-/// Actions and order IDs must remain the original trusted prepare output: this
-/// does not rederive canonical message bytes from the action JSON.
+/// Finalize after checking the canonical V12 bytes and verifying the named signer.
 pub fn finalize_transaction(
     prepared: PreparedMessage,
     signature: &str,
 ) -> Result<SignedTransaction> {
+    validate_prepared_message(&prepared)?;
     finalize_with_message(prepared, signature, None)
 }
 
-pub(crate) fn finalize_with_message(
-    prepared: PreparedMessage,
-    signature: &str,
-    signing_message: Option<&[u8]>,
-) -> Result<SignedTransaction> {
-    if signature.len() > 88 {
-        return Err(Error::SigningFailed(
-            "signature must encode exactly 64 bytes".into(),
-        ));
-    }
+pub(crate) fn validate_prepared_message(prepared: &PreparedMessage) -> Result<SignatureDomain> {
     if prepared.actions.is_empty() {
         return Err(Error::EmptyOrders);
     }
@@ -586,13 +575,7 @@ pub(crate) fn finalize_with_message(
                 "prepared transaction version does not match V12 signing bytes".into(),
             )
         })?;
-    let signature_bytes = bs58::decode(signature)
-        .into_vec()
-        .map_err(|_| Error::SigningFailed("signature must be base58".into()))?;
-    let decoded_signature = ed25519_dalek::Signature::from_slice(&signature_bytes)
-        .map_err(|_| Error::InvalidSignatureLength(signature_bytes.len()))?;
     let account = Pubkey::from_base58(&prepared.account)?;
-    let signer = Pubkey::from_base58(&prepared.signer)?;
     let suffix = body
         .len()
         .checked_sub(41)
@@ -600,14 +583,52 @@ pub(crate) fn finalize_with_message(
         .ok_or_else(|| {
             Error::SigningFailed("prepared message is missing its signing suffix".into())
         })?;
-    if suffix[..8] != prepared.nonce.to_le_bytes()
-        || suffix[8..40] != account.as_bytes()[..]
-        || !matches!(suffix[40], 1..=3)
-    {
+    if suffix[..8] != prepared.nonce.to_le_bytes() || suffix[8..40] != account.as_bytes()[..] {
         return Err(Error::SigningFailed(
-            "prepared account, nonce, or network domain does not match message bytes".into(),
+            "prepared account or nonce does not match message bytes".into(),
         ));
     }
+    let domain = match suffix[40] {
+        1 => SignatureDomain::Mainnet,
+        2 => SignatureDomain::Testnet,
+        3 => SignatureDomain::Devnet,
+        _ => {
+            return Err(Error::SigningFailed(
+                "invalid prepared network domain".into(),
+            ))
+        }
+    };
+    let canonical = crate::sdk_compat::serialize_prepared_actions(
+        &prepared.actions,
+        domain,
+        prepared.nonce,
+        &account,
+    )?;
+    if canonical != prepared.message_bytes {
+        return Err(Error::SigningFailed(
+            "prepared actions do not match canonical V12 signing bytes".into(),
+        ));
+    }
+    Ok(domain)
+}
+
+// Callers validate the raw preparation before using its bytes or finalizing.
+pub(crate) fn finalize_with_message(
+    prepared: PreparedMessage,
+    signature: &str,
+    signing_message: Option<&[u8]>,
+) -> Result<SignedTransaction> {
+    if signature.len() > 88 {
+        return Err(Error::SigningFailed(
+            "signature must encode exactly 64 bytes".into(),
+        ));
+    }
+    let signature_bytes = bs58::decode(signature)
+        .into_vec()
+        .map_err(|_| Error::SigningFailed("signature must be base58".into()))?;
+    let decoded_signature = ed25519_dalek::Signature::from_slice(&signature_bytes)
+        .map_err(|_| Error::InvalidSignatureLength(signature_bytes.len()))?;
+    let signer = Pubkey::from_base58(&prepared.signer)?;
     ed25519_dalek::VerifyingKey::from_bytes(signer.as_bytes())
         .and_then(|key| {
             key.verify_strict(

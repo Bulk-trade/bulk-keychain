@@ -862,7 +862,8 @@ impl std::str::FromStr for LiquidatorExecutionMode {
 }
 
 /// Per-instrument liquidator limits
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LiquidatorInstrumentConfig {
     pub symbol: String,
     pub execution_mode: LiquidatorExecutionMode,
@@ -914,7 +915,8 @@ impl Default for LiquidatorInstrumentConfig {
 }
 
 /// Update the signing account's liquidator configuration in SDK wire field order.
-#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LiquidatorConfig {
     pub cross_exposure: f64,
     pub scoring_skew: f64,

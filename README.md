@@ -393,9 +393,10 @@ When your backend/app holds the agent's private key in a `Signer`, you can sign 
 prepared message for a different trading account directly — no external wallet call
 needed. This covers the `account != signer` case where `signer` is the agent.
 
-`signPrepared` (`sign_prepared` in Python) rejects the request if `prepared.signer`
-does not match the signer's pubkey. For lower-level use, `signBytes` / `sign_bytes`
-returns the base58 signature so you can call `finalize*` yourself.
+`signPrepared` (`sign_prepared` in Python) rebuilds the V12 signing bytes from
+the prepared actions, account, nonce, and network before using the key. It checks
+that the prepared signer and network match the configured signer. For lower-level
+use, `signBytes` / `sign_bytes` signs arbitrary bytes and returns a base58 signature.
 
 #### TypeScript (Node.js)
 ```typescript
@@ -688,15 +689,10 @@ Existing Bulk `prepareOrder` exports raw Bulk message bytes for offchain
 
 ## Finalizing external Bulk signatures
 
-Finalization verifies a 64-byte Ed25519 signature against the named signer and
-prepared message bytes. It also checks that the prepared account and nonce match
-the signed suffix and that the network domain is recognized. Invalid signatures,
-changed account/nonce metadata, empty actions and malformed action JSON raise errors.
-
-Keep `actions` and optional order IDs from the original trusted prepare output.
-Finalization does **not** reconstruct canonical signing bytes from action JSON,
-so it does not prove that changed action JSON describes the signed message.
-Raw `signBytes` remains a low-level arbitrary-message signing API.
+Finalization rebuilds the canonical V12 signing bytes from the prepared actions,
+account, nonce, and network, then verifies the signature against the named signer.
+Malformed or mismatched preparations raise errors. Preserve optional order IDs
+from the original prepare output. Order IDs are outside the signed payload.
 
 Rust migration: `finalize_transaction` and `finalize_transaction_bytes` now return
 `Result<SignedTransaction>`; propagate errors with `?` or handle them explicitly.
@@ -742,5 +738,5 @@ signer and network. In Python use `prepare_wallet_message(raw_prepared, mode)`,
 Python wrapper fields are `prepared`, `signature_mode`, `message_bytes` (bytes), and
 `clear_sign_message`. Node uses an object; WASM uses a class with getters and retains
 its original preparation privately. Wrappers are language-specific, while the
-exact signing bytes match across bindings. Keep original actions and order IDs
-trusted and unchanged, as required by raw preparation/finalization.
+exact signing bytes match across bindings. Wallet preparation and finalization
+also check that the actions match the canonical V12 signing bytes.

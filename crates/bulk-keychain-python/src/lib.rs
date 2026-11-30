@@ -215,29 +215,11 @@ impl PySigner {
     /// Returns:
     ///     SignedTransaction dict ready for API submission
     fn sign_prepared(&self, prepared: &Bound<'_, PyDict>) -> PyResult<PyObject> {
-        let signer: String = prepared
-            .get_item("signer")?
-            .ok_or_else(|| PyValueError::new_err("Missing 'signer'"))?
-            .extract()?;
-        let my_pubkey = self.inner.pubkey().to_base58();
-        if signer != my_pubkey {
-            return Err(PyValueError::new_err(format!(
-                "Prepared message signer {signer} does not match signer pubkey {my_pubkey}"
-            )));
-        }
-
-        let message_bytes: Vec<u8> = prepared
-            .get_item("message_bytes")?
-            .ok_or_else(|| PyValueError::new_err("Missing 'message_bytes'"))?
-            .extract()?;
-
-        if message_bytes.last().copied() != Some(self.inner.signature_domain() as u8) {
-            return Err(PyValueError::new_err(
-                "Prepared message network domain does not match signer",
-            ));
-        }
-        let signature = self.inner.sign_bytes(&message_bytes);
-        py_finalize_transaction(prepared, &signature)
+        let signed = self
+            .inner
+            .sign_prepared(prepared_from_py(prepared)?)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        signed_to_py(prepared.py(), &signed)
     }
 
     // ========================================================================

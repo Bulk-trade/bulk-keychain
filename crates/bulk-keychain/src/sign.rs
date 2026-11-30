@@ -114,6 +114,32 @@ impl Signer {
         bs58::encode(signature.to_bytes()).into_string()
     }
 
+    /// Sign a prepared transaction after checking its actions and configured signer.
+    pub fn sign_prepared(&self, prepared: crate::PreparedMessage) -> Result<SignedTransaction> {
+        let domain = crate::prepare::validate_prepared_message(&prepared)?;
+        self.check_prepared_signer(&prepared, domain)?;
+        let signature = self.sign_bytes(&prepared.message_bytes);
+        crate::prepare::finalize_with_message(prepared, &signature, None)
+    }
+
+    pub(crate) fn check_prepared_signer(
+        &self,
+        prepared: &crate::PreparedMessage,
+        domain: SignatureDomain,
+    ) -> Result<()> {
+        if domain != self.signature_domain() {
+            return Err(Error::SigningFailed(
+                "prepared message network domain does not match signer".into(),
+            ));
+        }
+        if Pubkey::from_base58(&prepared.signer)? != self.pubkey() {
+            return Err(Error::SigningFailed(
+                "prepared message signer does not match signer public key".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn next_nonce(&self) -> u64 {
         self.nonce_manager
             .as_ref()

@@ -252,21 +252,10 @@ impl NativeSigner {
         &self,
         prepared: PreparedMessageOutput,
     ) -> Result<SignedTransactionOutput> {
-        let signer = self.pubkey();
-        if prepared.signer != signer {
-            return Err(Error::from_reason(format!(
-                "Prepared message signer {} does not match NativeSigner pubkey {}",
-                prepared.signer, signer
-            )));
-        }
-
-        if prepared.message_bytes.last().copied() != Some(self.inner.signature_domain() as u8) {
-            return Err(Error::from_reason(
-                "Prepared message network domain does not match signer",
-            ));
-        }
-        let signature = self.inner.sign_bytes(&prepared.message_bytes);
-        finalize_prepared_transaction(prepared, signature)
+        self.inner
+            .sign_prepared(prepared.try_into()?)
+            .map(Into::into)
+            .map_err(|error| Error::from_reason(error.to_string()))
     }
 
     // ========================================================================
@@ -1909,7 +1898,7 @@ impl TryFrom<WalletPreparedMessageOutput> for bulk_keychain::WalletPreparedMessa
     }
 }
 
-/// Select explicit wallet signing bytes for an original trusted raw preparation.
+/// Verify the raw preparation and select the wallet signing encoding.
 #[napi]
 pub fn prepare_wallet_message(
     prepared: PreparedMessageOutput,

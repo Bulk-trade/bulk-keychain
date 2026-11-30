@@ -252,22 +252,9 @@ impl WasmSigner {
     /// account and prepared.signer is this signer's pubkey.
     #[wasm_bindgen(js_name = signPrepared)]
     pub fn sign_prepared(&self, prepared: &WasmPreparedMessage) -> Result<JsValue, JsError> {
-        let signer = self.pubkey();
-        if prepared.inner.signer != signer {
-            return Err(JsError::new(&format!(
-                "Prepared message signer {} does not match signer pubkey {}",
-                prepared.inner.signer, signer
-            )));
-        }
-
-        if prepared.inner.message_bytes.last().copied() != Some(self.inner.signature_domain() as u8)
-        {
-            return Err(JsError::new(
-                "Prepared message network domain does not match signer",
-            ));
-        }
-        let signature = self.inner.sign_bytes(&prepared.inner.message_bytes);
-        let signed = finalize_transaction(prepared.inner.clone(), &signature)
+        let signed = self
+            .inner
+            .sign_prepared(prepared.inner.clone())
             .map_err(|error| JsError::new(&error.to_string()))?;
         to_js_value(&signed).map_err(|e| JsError::new(&e.to_string()))
     }
