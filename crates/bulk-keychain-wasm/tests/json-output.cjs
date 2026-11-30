@@ -33,6 +33,26 @@ test('signed, grouped and finalized actions serialize as JSON objects', () => {
   roundtrip('multisig', signer.signMultisigPropose(key.pubkey, [{l:{c:'BTC-USD',b:true,px:100,sz:1,tif:'GTC',r:false,i:false}}], nonce));
   if (process.env.BULK_KEYCHAIN_JSON_FIXTURES) fs.writeFileSync(process.env.BULK_KEYCHAIN_JSON_FIXTURES, JSON.stringify(fixtures, null, 2));
 });
+
+test('inline onFill survives direct signing and batch preparation', () => {
+  const stop = {type:'stop',symbol:'BTC-USD',isBuy:false,size:1,triggerPrice:90,slippage:25};
+  const onFill = {...order,onFill:{actions:[stop]}};
+  const options = {signatureDomain:'devnet',account:key.pubkey,nonce};
+  const expected = signer.signPrepared(w.prepareOrder(onFill, options));
+  assert.equal(expected.actions[0].of.trigger.l.px, 100);
+  assert.equal(expected.actions[0].of.actions[0].st.slippage, 25);
+
+  assert.deepEqual(signer.sign(onFill, nonce), expected);
+  assert.deepEqual(signer.signAll([onFill], nonce), [expected]);
+  assert.deepEqual(signer.signGroup([onFill], nonce), expected);
+  assert.deepEqual(signer.signPrepared(w.prepareAll([onFill], options)[0]), expected);
+  assert.deepEqual(signer.signPrepared(w.prepareGroup([onFill], options)), expected);
+
+  assert.throws(() => signer.sign({...order,onFill:{actions:[]}}, nonce), /at least one/);
+  assert.throws(() => signer.sign({...order,onFill:{actions:[onFill]}}, nonce), /nested onFill/);
+  assert.throws(() => signer.sign({...stop,onFill:onFill.onFill}, nonce), /market or limit/);
+});
+
 test('typed Solana instruction byte arrays and account objects stay unchanged', () => {
   const instruction = w.buildDepositInstruction(key.pubkey, '9007199254740993');
   assert.ok(Array.isArray(instruction.data));

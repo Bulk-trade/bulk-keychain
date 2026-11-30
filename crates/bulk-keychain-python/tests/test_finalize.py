@@ -1,5 +1,12 @@
 import unittest
-from bulk_keychain import Keypair, Signer, prepare_order, finalize_transaction
+from bulk_keychain import (
+    Keypair,
+    Signer,
+    finalize_transaction,
+    prepare_all_orders,
+    prepare_order,
+    prepare_order_group,
+)
 
 class FinalizationTests(unittest.TestCase):
     def test_v12_version_precedes_actions_in_signed_output(self):
@@ -54,6 +61,40 @@ class FinalizationTests(unittest.TestCase):
             signer.sign_prepared(prepared)
         self.assertEqual(Signer(key, "mainnet").sign_prepared(prepared)["nonce"], 42)
         self.assertEqual(finalize_transaction(prepared, signer.sign_bytes(prepared["message_bytes"]))["nonce"], 42)
+
+    def test_inline_on_fill_survives_direct_signing_and_batch_preparation(self):
+        key = Keypair(bytes([1]) * 32)
+        signer = Signer(key, "devnet")
+        nonce = 9_007_199_254_740_993
+        order = {
+            "type": "order", "symbol": "BTC-USD", "is_buy": True,
+            "price": 100.0, "size": 1.0,
+        }
+        stop = {
+            "type": "stop", "symbol": "BTC-USD", "is_buy": False,
+            "size": 1.0, "trigger_price": 90.0, "slippage": 25,
+        }
+        on_fill = {**order, "on_fill": {"actions": [stop]}}
+        prepared = prepare_order(on_fill, "devnet", key.pubkey, nonce=nonce)
+        expected = signer.sign_prepared(prepared)
+        callback = expected["actions"][0]["of"]
+        self.assertEqual(callback["trigger"]["l"]["px"], 100.0)
+        self.assertEqual(callback["actions"][0]["st"]["slippage"], 25)
+
+        self.assertEqual(signer.sign(on_fill, nonce=nonce), expected)
+        self.assertEqual(signer.sign_all([on_fill], base_nonce=nonce), [expected])
+        self.assertEqual(signer.sign_group([on_fill], nonce=nonce), expected)
+        prepared_all = prepare_all_orders([on_fill], "devnet", key.pubkey, base_nonce=nonce)
+        self.assertEqual(signer.sign_prepared(prepared_all[0]), expected)
+        prepared_group = prepare_order_group([on_fill], "devnet", key.pubkey, nonce=nonce)
+        self.assertEqual(signer.sign_prepared(prepared_group), expected)
+
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            signer.sign({**order, "on_fill": {"actions": []}}, nonce=nonce)
+        with self.assertRaisesRegex(ValueError, "nested on_fill"):
+            signer.sign({**order, "on_fill": {"actions": [on_fill]}}, nonce=nonce)
+        with self.assertRaisesRegex(ValueError, "market or limit"):
+            signer.sign({**stop, "on_fill": on_fill["on_fill"]}, nonce=nonce)
 
 if __name__ == "__main__":
     unittest.main()

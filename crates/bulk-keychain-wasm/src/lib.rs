@@ -1048,7 +1048,27 @@ struct PythOraclePriceInput {
 impl TryFrom<OrderInput> for OrderItem {
     type Error = String;
 
-    fn try_from(input: OrderInput) -> Result<Self, Self::Error> {
+    fn try_from(mut input: OrderInput) -> Result<Self, Self::Error> {
+        if let Some(on_fill) = input.on_fill.take() {
+            if on_fill.actions.is_empty() {
+                return Err("onFill requires at least one consequent action".into());
+            }
+            let trigger = Box::new(input.try_into()?);
+            let actions = on_fill
+                .actions
+                .into_iter()
+                .map(|action| {
+                    if action.on_fill.is_some()
+                        || matches!(action.item_type.as_str(), "onFill" | "of")
+                    {
+                        return Err("nested onFill is not supported".into());
+                    }
+                    action.try_into()
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            return Ok(OrderItem::OnFill(OnFill { trigger, actions }));
+        }
+
         match input.item_type.as_str() {
             "order" => {
                 let symbol = input.symbol.ok_or("order.symbol is required")?;
@@ -2003,44 +2023,15 @@ pub fn wasm_prepare_order(
         .map_err(|e| JsError::new(&e.to_string()))?;
     let nonce = parse_optional_nonce(opts.nonce)?;
 
-    // If onFill is present, wrap the parent inline as the OnFill trigger.
-    let on_fill_input = order_input.on_fill;
-    let order_input_no_fill = OrderInput {
-        on_fill: None,
-        ..order_input
-    };
-
-    let prepared = if let Some(of) = on_fill_input {
-        let parent: OrderItem = order_input_no_fill
-            .try_into()
-            .map_err(|e: String| JsError::new(&e))?;
-        let consequents: Result<Vec<OrderItem>, String> =
-            of.actions.into_iter().map(|a| a.try_into()).collect();
-        let of_item = OrderItem::OnFill(OnFill {
-            trigger: Box::new(parent),
-            actions: consequents.map_err(|e| JsError::new(&e))?,
-        });
-        prepare_message(
-            of_item,
-            opts.signature_domain,
-            &account,
-            signer.as_ref(),
-            nonce,
-        )
-        .map_err(|e| JsError::new(&e.to_string()))?
-    } else {
-        let order_item: OrderItem = order_input_no_fill
-            .try_into()
-            .map_err(|e: String| JsError::new(&e))?;
-        prepare_message(
-            order_item,
-            opts.signature_domain,
-            &account,
-            signer.as_ref(),
-            nonce,
-        )
-        .map_err(|e| JsError::new(&e.to_string()))?
-    };
+    let order_item = order_input.try_into().map_err(js_err)?;
+    let prepared = prepare_message(
+        order_item,
+        opts.signature_domain,
+        &account,
+        signer.as_ref(),
+        nonce,
+    )
+    .map_err(|e| JsError::new(&e.to_string()))?;
 
     Ok(WasmPreparedMessage { inner: prepared })
 }

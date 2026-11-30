@@ -705,7 +705,41 @@ fn parse_liquidator_config(obj: &Bound<'_, PyAny>) -> PyResult<LiquidatorConfig>
 
 fn parse_order_item(obj: &Bound<'_, PyAny>) -> PyResult<OrderItem> {
     let dict = obj.downcast::<PyDict>()?;
+    let item = parse_order_item_fields(dict)?;
+    let Some(on_fill) = dict.get_item("on_fill")? else {
+        return Ok(item);
+    };
+    let raw_actions = on_fill
+        .downcast::<PyDict>()?
+        .get_item("actions")?
+        .ok_or_else(|| PyValueError::new_err("Missing on_fill.actions"))?;
+    let actions = raw_actions.downcast::<PyList>()?;
+    if actions.is_empty() {
+        return Err(PyValueError::new_err(
+            "on_fill requires at least one consequent action",
+        ));
+    }
+    let actions = actions
+        .iter()
+        .map(|action| {
+            let dict = action.downcast::<PyDict>()?;
+            if dict.get_item("on_fill")?.is_some() {
+                return Err(PyValueError::new_err("nested on_fill is not supported"));
+            }
+            let item = parse_order_item_fields(dict)?;
+            if matches!(item, OrderItem::OnFill(_)) {
+                return Err(PyValueError::new_err("nested on_fill is not supported"));
+            }
+            Ok(item)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(OrderItem::OnFill(OnFill {
+        trigger: Box::new(item),
+        actions,
+    }))
+}
 
+fn parse_order_item_fields(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
     let item_type: String = dict
         .get_item("type")?
         .ok_or_else(|| PyValueError::new_err("Missing 'type' field"))?
@@ -1482,44 +1516,14 @@ fn py_prepare_order(
         .transpose()
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
-    // If on_fill is present, wrap the parent inline as the OnFill trigger.
-    let dict = order.downcast::<PyDict>().ok();
-    let on_fill_obj = dict
-        .as_ref()
-        .and_then(|d| d.get_item("on_fill").ok().flatten());
-
-    let prepared = if let Some(of_obj) = on_fill_obj {
-        let parent = parse_order_item(order)?;
-        let of_dict = of_obj.downcast::<PyDict>()?;
-        let raw_actions = of_dict
-            .get_item("actions")?
-            .ok_or_else(|| PyValueError::new_err("Missing on_fill.actions"))?;
-        let actions_list = raw_actions.downcast::<PyList>()?;
-        let consequents: PyResult<Vec<OrderItem>> =
-            actions_list.iter().map(|a| parse_order_item(&a)).collect();
-        let of_item = OrderItem::OnFill(OnFill {
-            trigger: Box::new(parent),
-            actions: consequents?,
-        });
-        prepare_message(
-            of_item,
-            signature_domain,
-            &account_pk,
-            signer_pk.as_ref(),
-            nonce,
-        )
-        .map_err(|e| PyValueError::new_err(e.to_string()))?
-    } else {
-        let order_item = parse_order_item(order)?;
-        prepare_message(
-            order_item,
-            signature_domain,
-            &account_pk,
-            signer_pk.as_ref(),
-            nonce,
-        )
-        .map_err(|e| PyValueError::new_err(e.to_string()))?
-    };
+    let prepared = prepare_message(
+        parse_order_item(order)?,
+        signature_domain,
+        &account_pk,
+        signer_pk.as_ref(),
+        nonce,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     Python::with_gil(|py| prepared_to_py(py, &prepared))
 }
