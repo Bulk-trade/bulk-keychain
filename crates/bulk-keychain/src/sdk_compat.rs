@@ -623,15 +623,17 @@ struct TxMultisigProposalRef {
 }
 
 #[derive(Clone, Debug, Serialize)]
+struct TxMultisigSigners(#[serde(with = "serde_pubkey_vec")] Vec<Pubkey>);
+
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TxUpdateMultisigPolicy {
     #[serde(with = "serde_pubkey", rename = "m")]
     multisig: Pubkey,
-    #[serde(with = "serde_pubkey_vec")]
-    signers: Vec<Pubkey>,
-    threshold: u32,
-    time_lock_secs: u32,
-    proposal_lifetime_secs: u32,
+    signers: Option<TxMultisigSigners>,
+    threshold: Option<u32>,
+    time_lock_secs: Option<u32>,
+    proposal_lifetime_secs: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1029,10 +1031,10 @@ fn action_to_tx_actions(action: &Action) -> Result<Vec<TxAction>> {
         Action::UpdateMultisigPolicy(action) => Ok(vec![TxAction::UpdateMultisigPolicy(
             TxUpdateMultisigPolicy {
                 multisig: action.multisig,
-                signers: action.signers.clone(),
-                threshold: action.threshold,
-                time_lock_secs: action.time_lock_secs,
-                proposal_lifetime_secs: action.proposal_lifetime_secs,
+                signers: Some(TxMultisigSigners(action.signers.clone())),
+                threshold: Some(action.threshold),
+                time_lock_secs: Some(action.time_lock_secs),
+                proposal_lifetime_secs: Some(action.proposal_lifetime_secs),
             },
         )]),
         Action::ApproveCommissionFee(action) => {
