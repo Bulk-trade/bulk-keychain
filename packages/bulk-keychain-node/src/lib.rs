@@ -956,17 +956,9 @@ impl TryFrom<OrderInput> for OrderItem {
                     Some(ot) => match ot.type_name.as_str() {
                         "limit" => {
                             let tif_str = ot.tif.as_deref().unwrap_or("GTC");
-                            let tif = match tif_str.to_uppercase().as_str() {
-                                "GTC" => TimeInForce::Gtc,
-                                "IOC" => TimeInForce::Ioc,
-                                "ALO" => TimeInForce::Alo,
-                                _ => {
-                                    return Err(Error::from_reason(format!(
-                                        "Invalid tif: {}",
-                                        tif_str
-                                    )))
-                                }
-                            };
+                            let tif = tif_str.to_ascii_uppercase().parse().map_err(|_| {
+                                Error::from_reason(format!("Invalid tif: {tif_str}"))
+                            })?;
                             OrderType::limit(tif)
                         }
                         "trigger" | "market" => OrderType::Trigger {

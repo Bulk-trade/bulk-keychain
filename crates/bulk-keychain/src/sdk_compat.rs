@@ -127,25 +127,6 @@ mod serde_opt_f64 {
 }
 
 #[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "UPPERCASE")]
-enum TxTimeInForce {
-    Gtc,
-    Ioc,
-    Alo,
-}
-
-impl From<TimeInForce> for TxTimeInForce {
-    #[inline]
-    fn from(value: TimeInForce) -> Self {
-        match value {
-            TimeInForce::Gtc => Self::Gtc,
-            TimeInForce::Ioc => Self::Ioc,
-            TimeInForce::Alo => Self::Alo,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
 struct TxCommission {
     #[serde(with = "serde_pubkey")]
     to: Pubkey,
@@ -218,7 +199,7 @@ struct TxLimitOrder {
     is_buy: bool,
     price: f64,
     size: f64,
-    tif: TxTimeInForce,
+    tif: TimeInForce,
     reduce_only: bool,
     iso: bool,
     commission: Option<TxCommission>,
@@ -271,7 +252,7 @@ struct TxOrderHashLimitOrder {
     #[serde(rename = "sz", with = "serde_safe_f64")]
     size: f64,
     #[serde(rename = "tif")]
-    tif: TxTimeInForce,
+    tif: TimeInForce,
     #[serde(rename = "r")]
     reduce_only: bool,
     #[serde(rename = "i")]
@@ -798,7 +779,7 @@ fn order_item_to_tx_action(item: &OrderItem) -> Result<TxAction> {
                 is_buy: order.is_buy,
                 price: order.price,
                 size: order.size,
-                tif: TxTimeInForce::from(tif),
+                tif,
                 reduce_only: order.reduce_only,
                 iso: order.iso,
                 commission: order.commission.map(TxCommission::try_from).transpose()?,
@@ -1118,7 +1099,7 @@ fn order_item_to_order_hash_action(item: &OrderItem) -> Result<Option<TxOrderHas
                     is_buy: order.is_buy,
                     price: order.price,
                     size: order.size,
-                    tif: TxTimeInForce::from(tif),
+                    tif,
                     reduce_only: order.reduce_only,
                     iso: order.iso,
                 })))

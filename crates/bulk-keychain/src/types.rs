@@ -197,6 +197,12 @@ pub enum TimeInForce {
     Ioc,
     /// Add Liquidity Only - post-only, maker order
     Alo,
+    /// Slide a crossing post-only order to the most aggressive non-crossing tick.
+    #[serde(rename = "ALO_SLIDE")]
+    AloSlide,
+    /// Move a crossing post-only order to the same-side best price.
+    #[serde(rename = "ALO_JOIN")]
+    AloJoin,
 }
 
 impl TimeInForce {
@@ -206,6 +212,23 @@ impl TimeInForce {
             Self::Gtc => 0,
             Self::Ioc => 1,
             Self::Alo => 2,
+            Self::AloSlide => 3,
+            Self::AloJoin => 4,
+        }
+    }
+}
+
+impl std::str::FromStr for TimeInForce {
+    type Err = crate::Error;
+
+    fn from_str(value: &str) -> crate::Result<Self> {
+        match value {
+            "GTC" => Ok(Self::Gtc),
+            "IOC" => Ok(Self::Ioc),
+            "ALO" => Ok(Self::Alo),
+            "ALO_SLIDE" => Ok(Self::AloSlide),
+            "ALO_JOIN" => Ok(Self::AloJoin),
+            _ => Err(crate::Error::InvalidOrder(format!("invalid tif: {value}"))),
         }
     }
 }

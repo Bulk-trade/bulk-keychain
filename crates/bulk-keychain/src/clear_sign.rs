@@ -1,5 +1,5 @@
 //! Exact SDK clear-sign text for the explicitly supported wallet action subset.
-use crate::{Error, PreparedMessage, Result};
+use crate::{Error, PreparedMessage, Result, TimeInForce};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
@@ -120,9 +120,7 @@ fn action_line(action: &Value, depth: usize) -> Result<String> {
         )),
         "l" => {
             let tif = text(body, "tif")?;
-            if !matches!(tif, "GTC" | "IOC" | "ALO") {
-                return Err(invalid("tif"));
-            }
+            tif.parse::<TimeInForce>().map_err(|_| invalid("tif"))?;
             Ok(format!(
                 "Limit {} {} px={} sz={} tif={} ro={} iso={}",
                 text(body, "c")?,

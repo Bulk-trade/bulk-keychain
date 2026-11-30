@@ -61,7 +61,7 @@ Keep `version` before `actions` when constructing the JSON body. The SDK reads i
     "is_buy": True,
     "price": 100000.0,
     "size": 0.1,
-    "order_type": {"type": "limit", "tif": "GTC"}  # GTC, IOC, or ALO
+    "order_type": {"type": "limit", "tif": "GTC"}  # GTC, IOC, ALO, ALO_SLIDE, or ALO_JOIN
 }
 ```
 

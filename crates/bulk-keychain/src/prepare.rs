@@ -818,17 +818,12 @@ pub(crate) fn order_item_to_json(item: &OrderItem) -> Result<serde_json::Value> 
     match item {
         OrderItem::Order(order) => match &order.order_type {
             OrderType::Limit { tif } => {
-                let tif_str = match tif {
-                    TimeInForce::Gtc => "GTC",
-                    TimeInForce::Ioc => "IOC",
-                    TimeInForce::Alo => "ALO",
-                };
                 let mut body = json!({
                     "c": order.symbol,
                     "b": order.is_buy,
                     "px": order.price,
                     "sz": order.size,
-                    "tif": tif_str,
+                    "tif": tif,
                     "r": order.reduce_only,
                     "i": order.iso
                 });

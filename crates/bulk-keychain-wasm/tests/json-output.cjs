@@ -113,6 +113,25 @@ test('compact orders preserve builder codes and decimal strings through signing'
   assert.deepEqual(proposal.actions[0].msp.a, signed.actions);
 });
 
+test('post-only slide and join match across friendly and compact orders', () => {
+  const options = {signatureDomain:'devnet',account:key.pubkey,nonce};
+  const orderIds = new Set();
+  for (const tif of ['ALO_SLIDE', 'ALO_JOIN']) {
+    const input = {...order,orderType:{type:'limit',tif:tif.toLowerCase()}};
+    const signed = signer.sign(input, nonce);
+    const prepared = w.prepareOrder(input, options);
+    assert.equal(signed.actions[0].l.tif, tif);
+    assert.deepEqual(signed, signer.signPrepared(prepared));
+
+    const compact = w.prepareActionGroup(signed.actions, options);
+    assert.deepEqual(compact.messageBytes, prepared.messageBytes);
+    assert.ok(w.prepareWalletMessage(prepared, 'offchain').clearSignMessage.includes(`tif=${tif} `));
+    assert.ok(prepared.orderId);
+    orderIds.add(prepared.orderId);
+  }
+  assert.equal(orderIds.size, 2);
+});
+
 test('compact conditional limits distinguish omitted values from invalid decimals', () => {
   const options = {signatureDomain:'devnet',account:key.pubkey,nonce};
   const stop = {c:'BTC-USD',d:false,sz:1,tr:90};

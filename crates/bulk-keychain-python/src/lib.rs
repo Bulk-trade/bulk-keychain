@@ -788,17 +788,9 @@ fn parse_order_item_fields(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
                             .map(|value| value.extract())
                             .transpose()?
                             .unwrap_or_else(|| "GTC".to_string());
-                        let tif = match tif_str.to_uppercase().as_str() {
-                            "GTC" => TimeInForce::Gtc,
-                            "IOC" => TimeInForce::Ioc,
-                            "ALO" => TimeInForce::Alo,
-                            _ => {
-                                return Err(PyValueError::new_err(format!(
-                                    "Invalid tif: {}",
-                                    tif_str
-                                )))
-                            }
-                        };
+                        let tif = tif_str.to_ascii_uppercase().parse().map_err(|_| {
+                            PyValueError::new_err(format!("Invalid tif: {tif_str}"))
+                        })?;
                         OrderType::limit(tif)
                     }
                     "trigger" | "market" => {
@@ -1228,12 +1220,10 @@ fn parse_compact_order_item(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
             .map(|value| value.extract())
             .transpose()?
             .unwrap_or_else(|| "GTC".to_string());
-        let tif = match tif_str.to_uppercase().as_str() {
-            "GTC" => TimeInForce::Gtc,
-            "IOC" => TimeInForce::Ioc,
-            "ALO" => TimeInForce::Alo,
-            _ => return Err(PyValueError::new_err(format!("Invalid l.tif: {}", tif_str))),
-        };
+        let tif = tif_str
+            .to_ascii_uppercase()
+            .parse()
+            .map_err(|_| PyValueError::new_err(format!("Invalid l.tif: {tif_str}")))?;
         let client_id = if let Some(cloid) = limit.get_item("cloid")? {
             let cloid_str: String = cloid.extract()?;
             Some(Hash::from_base58(&cloid_str).map_err(|e| PyValueError::new_err(e.to_string()))?)

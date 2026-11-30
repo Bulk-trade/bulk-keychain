@@ -1104,12 +1104,10 @@ impl TryFrom<OrderInput> for OrderItem {
                     Some(ot) => match ot.type_name.as_str() {
                         "limit" => {
                             let tif_str = ot.tif.as_deref().unwrap_or("GTC");
-                            let tif = match tif_str.to_uppercase().as_str() {
-                                "GTC" => TimeInForce::Gtc,
-                                "IOC" => TimeInForce::Ioc,
-                                "ALO" => TimeInForce::Alo,
-                                _ => return Err(format!("Invalid tif: {}", tif_str)),
-                            };
+                            let tif = tif_str
+                                .to_ascii_uppercase()
+                                .parse()
+                                .map_err(|_| format!("Invalid tif: {tif_str}"))?;
                             OrderType::limit(tif)
                         }
                         "trigger" | "market" => OrderType::Trigger {
@@ -1455,12 +1453,10 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
     match tag.as_str() {
         "l" => {
             let p = json_obj(payload, "l")?;
-            let tif = match json_str(p, "tif")?.to_uppercase().as_str() {
-                "GTC" => TimeInForce::Gtc,
-                "IOC" => TimeInForce::Ioc,
-                "ALO" => TimeInForce::Alo,
-                other => return Err(js_err(format!("invalid tif: {other}"))),
-            };
+            let tif = json_str(p, "tif")?
+                .to_ascii_uppercase()
+                .parse::<TimeInForce>()
+                .map_err(|error| js_err(error.to_string()))?;
             Ok(OrderItem::Order(Order {
                 symbol: json_str(p, "c")?.to_string(),
                 is_buy: json_bool(p, "b", false)?,

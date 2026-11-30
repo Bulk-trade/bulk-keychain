@@ -6,7 +6,7 @@ SignatureDomain = Literal["mainnet", "testnet", "devnet"]
 
 class OrderTypeLimit(TypedDict):
     type: Literal["limit"]
-    tif: NotRequired[Literal["GTC", "IOC", "ALO"]]
+    tif: NotRequired[Literal["GTC", "IOC", "ALO", "ALO_SLIDE", "ALO_JOIN"]]
 
 class OrderTypeTrigger(TypedDict):
     type: Literal["trigger", "market"]

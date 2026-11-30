@@ -455,7 +455,7 @@ signed = agent.sign_prepared(prepared)
   isBuy: true,
   price: 100000,
   size: 0.1,
-  orderType: { type: 'limit', tif: 'GTC' }  // GTC, IOC, or ALO
+  orderType: { type: 'limit', tif: 'GTC' }  // GTC, IOC, ALO, ALO_SLIDE, or ALO_JOIN
 }
 ```
 
