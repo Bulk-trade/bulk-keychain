@@ -907,10 +907,34 @@ impl From<bulk_keychain::SignedTransaction> for SignedTransactionOutput {
     }
 }
 
+impl OrderInput {
+    fn into_nested_item(self) -> Result<OrderItem> {
+        if self.on_fill.is_some() {
+            return Err(Error::from_reason("nested onFill is not supported"));
+        }
+        self.try_into()
+    }
+}
+
 impl TryFrom<OrderInput> for OrderItem {
     type Error = Error;
 
-    fn try_from(input: OrderInput) -> Result<Self> {
+    fn try_from(mut input: OrderInput) -> Result<Self> {
+        if let Some(on_fill) = input.on_fill.take() {
+            if on_fill.actions.is_empty() {
+                return Err(Error::from_reason(
+                    "onFill requires at least one consequent action",
+                ));
+            }
+            let trigger = Box::new(input.try_into()?);
+            let actions = on_fill
+                .actions
+                .into_iter()
+                .map(OrderInput::into_nested_item)
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(OrderItem::OnFill(OnFill { trigger, actions }));
+        }
+
         match input.item_type.as_str() {
             "order" => {
                 let symbol = input
@@ -1119,8 +1143,10 @@ impl TryFrom<OrderInput> for OrderItem {
                 let raw_actions = input
                     .actions
                     .ok_or_else(|| Error::from_reason("trig.actions is required"))?;
-                let actions: Result<Vec<OrderItem>> =
-                    raw_actions.into_iter().map(|a| a.try_into()).collect();
+                let actions: Result<Vec<OrderItem>> = raw_actions
+                    .into_iter()
+                    .map(OrderInput::into_nested_item)
+                    .collect();
                 Ok(OrderItem::TriggerBasket(TriggerBasket {
                     symbol,
                     is_buy,
@@ -1306,34 +1332,14 @@ pub fn prepare_order(order: OrderInput, options: PrepareOptions) -> Result<Prepa
         .map_err(|e| Error::from_reason(e.to_string()))?;
     let nonce = parse_optional_nonce(options.nonce)?;
 
-    // If onFill is present, wrap the parent inline as the OnFill trigger.
-    let on_fill_input = order.on_fill;
-    let order_no_fill = OrderInput {
-        on_fill: None,
-        ..order
-    };
-
-    let prepared = if let Some(of) = on_fill_input {
-        let parent: OrderItem = order_no_fill.try_into()?;
-        let consequents: Result<Vec<OrderItem>> =
-            of.actions.into_iter().map(|a| a.try_into()).collect();
-        let of_item = OrderItem::OnFill(OnFill {
-            trigger: Box::new(parent),
-            actions: consequents?,
-        });
-        prepare_message(of_item, signature_domain, &account, signer.as_ref(), nonce)
-            .map_err(|e| Error::from_reason(e.to_string()))?
-    } else {
-        let order_item: OrderItem = order_no_fill.try_into()?;
-        prepare_message(
-            order_item,
-            signature_domain,
-            &account,
-            signer.as_ref(),
-            nonce,
-        )
-        .map_err(|e| Error::from_reason(e.to_string()))?
-    };
+    let prepared = prepare_message(
+        order.try_into()?,
+        signature_domain,
+        &account,
+        signer.as_ref(),
+        nonce,
+    )
+    .map_err(|e| Error::from_reason(e.to_string()))?;
 
     Ok(prepared.into())
 }
