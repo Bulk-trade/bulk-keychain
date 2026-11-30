@@ -1311,6 +1311,35 @@ fn json_f64(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Result<f64, 
         .ok_or_else(|| js_err(format!("{key} is required")))
 }
 
+fn json_order_f64(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Result<f64, JsError> {
+    json_optional_order_f64(obj, key)?.ok_or_else(|| js_err(format!("{key} is required")))
+}
+
+fn json_optional_order_f64(
+    obj: &serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Result<Option<f64>, JsError> {
+    let Some(value) = obj.get(key).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let number = value
+        .as_f64()
+        .or_else(|| value.as_str()?.parse::<f64>().ok());
+    // SDK order decimals use eight fixed-point places, with zero and u64::MAX
+    // reserved. Reject malformed optional values before building the action.
+    number
+        .filter(|number| {
+            let units = (number * 1e8).round();
+            units >= 1.0 && units < u64::MAX as f64
+        })
+        .map(Some)
+        .ok_or_else(|| {
+            js_err(format!(
+                "{key} must be a positive decimal in fixed-point range"
+            ))
+        })
+}
+
 fn json_u32(
     obj: &serde_json::Map<String, JsonValue>,
     key: &str,
@@ -1385,8 +1414,8 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
             Ok(OrderItem::Order(Order {
                 symbol: json_str(p, "c")?.to_string(),
                 is_buy: json_bool(p, "b", false)?,
-                price: json_f64(p, "px")?,
-                size: json_f64(p, "sz")?,
+                price: json_order_f64(p, "px")?,
+                size: json_order_f64(p, "sz")?,
                 reduce_only: json_bool(p, "r", false)?,
                 iso: json_bool(p, "i", false)?,
                 iso_account: p
@@ -1401,7 +1430,7 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
                     .map(Hash::from_base58)
                     .transpose()
                     .map_err(|e| js_err(e.to_string()))?,
-                commission: None,
+                commission: json_builder_code(p)?,
                 slippage: None,
             }))
         }
@@ -1411,7 +1440,7 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
                 symbol: json_str(p, "c")?.to_string(),
                 is_buy: json_bool(p, "b", false)?,
                 price: 0.0,
-                size: json_f64(p, "sz")?,
+                size: json_order_f64(p, "sz")?,
                 reduce_only: json_bool(p, "r", false)?,
                 iso: json_bool(p, "i", false)?,
                 iso_account: p
@@ -1421,11 +1450,8 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
                     .transpose()?,
                 order_type: OrderType::market(),
                 client_id: None,
-                commission: None,
-                slippage: p
-                    .contains_key("slippage")
-                    .then(|| json_f64(p, "slippage"))
-                    .transpose()?,
+                commission: json_builder_code(p)?,
+                slippage: json_optional_order_f64(p, "slippage")?,
             }))
         }
         "cx" => {
@@ -1440,7 +1466,7 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
             Ok(OrderItem::Modify(Modify::new(
                 json_hash(p, "oid")?,
                 json_str(p, "c")?.to_string(),
-                json_f64(p, "sz")?,
+                json_order_f64(p, "sz")?,
             )))
         }
         "cxa" => {
@@ -1463,15 +1489,12 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
             Ok(OrderItem::Stop(Stop {
                 symbol: json_str(p, "c")?.to_string(),
                 is_buy: json_bool(p, "d", false)?,
-                size: json_f64(p, "sz")?,
-                trigger_price: json_f64(p, "tr")?,
-                limit_price: p.get("lim").and_then(JsonValue::as_f64).unwrap_or(f64::NAN),
+                size: json_order_f64(p, "sz")?,
+                trigger_price: json_order_f64(p, "tr")?,
+                limit_price: json_optional_order_f64(p, "lim")?.unwrap_or(f64::NAN),
                 iso: json_bool(p, "i", false)?,
                 commission: json_builder_code(p)?,
-                slippage: p
-                    .contains_key("slippage")
-                    .then(|| json_f64(p, "slippage"))
-                    .transpose()?,
+                slippage: json_optional_order_f64(p, "slippage")?,
             }))
         }
         "tp" => {
@@ -1479,15 +1502,12 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
             Ok(OrderItem::TakeProfit(TakeProfit {
                 symbol: json_str(p, "c")?.to_string(),
                 is_buy: json_bool(p, "d", false)?,
-                size: json_f64(p, "sz")?,
-                trigger_price: json_f64(p, "tr")?,
-                limit_price: p.get("lim").and_then(JsonValue::as_f64).unwrap_or(f64::NAN),
+                size: json_order_f64(p, "sz")?,
+                trigger_price: json_order_f64(p, "tr")?,
+                limit_price: json_optional_order_f64(p, "lim")?.unwrap_or(f64::NAN),
                 iso: json_bool(p, "i", false)?,
                 commission: json_builder_code(p)?,
-                slippage: p
-                    .contains_key("slippage")
-                    .then(|| json_f64(p, "slippage"))
-                    .transpose()?,
+                slippage: json_optional_order_f64(p, "slippage")?,
             }))
         }
         "rng" => {
@@ -1495,27 +1515,15 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
             Ok(OrderItem::RangeOco(RangeOco {
                 symbol: json_str(p, "c")?.to_string(),
                 is_buy: json_bool(p, "d", false)?,
-                size: json_f64(p, "sz")?,
-                collar_min: json_f64(p, "pmin")?,
-                collar_max: json_f64(p, "pmax")?,
-                limit_min: p
-                    .get("lmin")
-                    .and_then(JsonValue::as_f64)
-                    .unwrap_or(f64::NAN),
-                limit_max: p
-                    .get("lmax")
-                    .and_then(JsonValue::as_f64)
-                    .unwrap_or(f64::NAN),
+                size: json_order_f64(p, "sz")?,
+                collar_min: json_order_f64(p, "pmin")?,
+                collar_max: json_order_f64(p, "pmax")?,
+                limit_min: json_optional_order_f64(p, "lmin")?.unwrap_or(f64::NAN),
+                limit_max: json_optional_order_f64(p, "lmax")?.unwrap_or(f64::NAN),
                 iso: json_bool(p, "i", false)?,
                 commission: json_builder_code(p)?,
-                sl_slippage: p
-                    .contains_key("slSlippage")
-                    .then(|| json_f64(p, "slSlippage"))
-                    .transpose()?,
-                tp_slippage: p
-                    .contains_key("tpSlippage")
-                    .then(|| json_f64(p, "tpSlippage"))
-                    .transpose()?,
+                sl_slippage: json_optional_order_f64(p, "slSlippage")?,
+                tp_slippage: json_optional_order_f64(p, "tpSlippage")?,
             }))
         }
         "trig" => {
@@ -1532,7 +1540,7 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
             Ok(OrderItem::TriggerBasket(TriggerBasket {
                 symbol: json_str(p, "c")?.to_string(),
                 is_buy: json_bool(p, "d", false)?,
-                trigger_price: json_f64(p, "tr")?,
+                trigger_price: json_order_f64(p, "tr")?,
                 actions: nested,
             }))
         }
@@ -1561,16 +1569,13 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
             Ok(OrderItem::TrailingStop(TrailingStop {
                 symbol: json_str(p, "c")?.to_string(),
                 is_buy: json_bool(p, "b", false)?,
-                size: json_f64(p, "sz")?,
+                size: json_order_f64(p, "sz")?,
                 trail_bps: json_u32(p, "trb", None)?,
                 step_bps: json_u32(p, "stb", None)?,
-                limit_price: p.get("lim").and_then(JsonValue::as_f64),
+                limit_price: json_optional_order_f64(p, "lim")?,
                 iso: json_bool(p, "i", false)?,
                 commission: json_builder_code(p)?,
-                slippage: p
-                    .contains_key("slippage")
-                    .then(|| json_f64(p, "slippage"))
-                    .transpose()?,
+                slippage: json_optional_order_f64(p, "slippage")?,
             }))
         }
         _ => parse_order_input_value(value)?.try_into().map_err(js_err),

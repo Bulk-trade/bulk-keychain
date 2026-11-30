@@ -89,6 +89,44 @@ test('explicit batch nonces are checked without advancing the counter', () => {
   assert.equal(counter.sign(order).nonce, '1');
 });
 
+test('compact orders preserve builder codes and decimal strings through signing', () => {
+  const options = {signatureDomain:'devnet',account:key.pubkey,nonce};
+  const builderCode = {to:key.pubkey,fee:4};
+  const actions = [
+    {l:{c:'BTC-USD',b:true,px:'100.25',sz:'1.25',tif:'GTC',r:false,i:false,builderCode}},
+    {m:{c:'BTC-USD',b:true,sz:'1.25',r:false,i:false,slippage:'25.5',builderCode}},
+    {st:{c:'BTC-USD',d:false,sz:'1.25',tr:'90.5',lim:'88.75',i:false}},
+    {tp:{c:'BTC-USD',d:true,sz:'1.25',tr:'110.5',lim:'108.75',i:false}},
+    {rng:{c:'BTC-USD',d:false,sz:'1.25',pmin:'90.5',pmax:'110.5',lmin:'88.75',lmax:'108.75',i:false}},
+    {trl:{c:'BTC-USD',b:true,sz:'1.25',trb:100,stb:10,lim:'88.75',i:false}},
+  ];
+  const signed = signer.signPrepared(w.prepareActionGroup(actions, options));
+  assert.deepEqual(signed.actions, [
+    {l:{...actions[0].l,px:100.25,sz:1.25}},
+    {m:{...actions[1].m,sz:1.25,slippage:25.5}},
+    {st:{...actions[2].st,sz:1.25,tr:90.5,lim:88.75}},
+    {tp:{...actions[3].tp,sz:1.25,tr:110.5,lim:108.75}},
+    {rng:{...actions[4].rng,sz:1.25,pmin:90.5,pmax:110.5,lmin:88.75,lmax:108.75}},
+    {trl:{...actions[5].trl,sz:1.25,lim:88.75}},
+  ]);
+  const proposal = signer.signPrepared(w.prepareMultisigPropose(key.pubkey, actions, options));
+  assert.deepEqual(proposal.actions[0].msp.a, signed.actions);
+});
+
+test('compact conditional limits distinguish omitted values from invalid decimals', () => {
+  const options = {signatureDomain:'devnet',account:key.pubkey,nonce};
+  const stop = {c:'BTC-USD',d:false,sz:1,tr:90};
+  const omitted = w.prepareActionGroup([{st:stop}], options);
+  const explicitNull = w.prepareActionGroup([{st:{...stop,lim:null}}], options);
+  assert.deepEqual(explicitNull.messageBytes, omitted.messageBytes);
+  for (const lim of ['invalid', 'NaN', '0', '0.000000001', '1e100', false]) {
+    assert.throws(
+      () => w.prepareActionGroup([{st:{...stop,lim}}], options),
+      /lim must be a positive decimal/,
+    );
+  }
+});
+
 test('typed Solana instruction byte arrays and account objects stay unchanged', () => {
   const instruction = w.buildDepositInstruction(key.pubkey, '9007199254740993');
   assert.ok(Array.isArray(instruction.data));
