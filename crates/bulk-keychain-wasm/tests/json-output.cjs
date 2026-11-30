@@ -166,6 +166,29 @@ test('multisig policy updates preserve omitted fields and explicit zero', () => 
   assert.throws(() => w.prepareActionGroup([{msu:{...update,timeLockSecs:-1}}], options), /invalid multisig policy update/);
 });
 
+test('multisig proposal IDs must be non-negative safe integers', () => {
+  const multisig = key.pubkey;
+  const options = {signatureDomain:'devnet',account:key.pubkey,nonce};
+  for (const [method, tag] of [['Approve','msa'], ['Reject','msr'], ['Cancel','msc'], ['Execute','mse']]) {
+    for (const id of [0, 42, Number.MAX_SAFE_INTEGER]) {
+      const prepared = w[`prepareMultisig${method}`](multisig, id, options);
+      const signed = signer[`signMultisig${method}`](multisig, id, nonce);
+      const compact = w.prepareActionGroup([{[tag]:{m:multisig,p:id}}], options);
+      const named = w.prepareActionGroup([{[`multisig${method}`]:{multisig,proposalId:id}}], options);
+      assert.deepEqual(signed.actions, [{[tag]:{m:multisig,p:id}}]);
+      assert.deepEqual(signed, signer.signPrepared(prepared));
+      assert.deepEqual(compact.messageBytes, prepared.messageBytes);
+      assert.deepEqual(named.messageBytes, prepared.messageBytes);
+    }
+    for (const id of [-1, 1.9, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '1', true, null, undefined]) {
+      const error = /proposal ID must be a non-negative safe JavaScript integer/;
+      assert.throws(() => w[`prepareMultisig${method}`](multisig, id, options), error);
+      assert.throws(() => signer[`signMultisig${method}`](multisig, id, nonce), error);
+      assert.throws(() => w.prepareActionGroup([{[tag]:{m:multisig,p:id}}], options), error);
+    }
+  }
+});
+
 test('typed Solana instruction byte arrays and account objects stay unchanged', () => {
   const instruction = w.buildDepositInstruction(key.pubkey, '9007199254740993');
   assert.ok(Array.isArray(instruction.data));

@@ -655,7 +655,7 @@ impl WasmSigner {
     pub fn sign_multisig_approve(
         &mut self,
         multisig: &str,
-        proposal_id: f64,
+        #[wasm_bindgen(unchecked_param_type = "number")] proposal_id: JsValue,
         nonce: Option<String>,
     ) -> Result<JsValue, JsError> {
         let multisig = Pubkey::from_base58(multisig).map_err(|e| JsError::new(&e.to_string()))?;
@@ -664,7 +664,7 @@ impl WasmSigner {
         let signed = self
             .inner
             .sign_multisig_approve(
-                MultisigApprove::new(multisig, proposal_id as u64),
+                MultisigApprove::new(multisig, parse_proposal_id(proposal_id.as_f64())?),
                 nonce_val,
             )
             .map_err(|e| JsError::new(&e.to_string()))?;
@@ -677,7 +677,7 @@ impl WasmSigner {
     pub fn sign_multisig_reject(
         &mut self,
         multisig: &str,
-        proposal_id: f64,
+        #[wasm_bindgen(unchecked_param_type = "number")] proposal_id: JsValue,
         nonce: Option<String>,
     ) -> Result<JsValue, JsError> {
         let multisig = Pubkey::from_base58(multisig).map_err(|e| JsError::new(&e.to_string()))?;
@@ -685,7 +685,10 @@ impl WasmSigner {
 
         let signed = self
             .inner
-            .sign_multisig_reject(MultisigReject::new(multisig, proposal_id as u64), nonce_val)
+            .sign_multisig_reject(
+                MultisigReject::new(multisig, parse_proposal_id(proposal_id.as_f64())?),
+                nonce_val,
+            )
             .map_err(|e| JsError::new(&e.to_string()))?;
 
         to_js_value(&signed).map_err(|e| JsError::new(&e.to_string()))
@@ -696,7 +699,7 @@ impl WasmSigner {
     pub fn sign_multisig_cancel(
         &mut self,
         multisig: &str,
-        proposal_id: f64,
+        #[wasm_bindgen(unchecked_param_type = "number")] proposal_id: JsValue,
         nonce: Option<String>,
     ) -> Result<JsValue, JsError> {
         let multisig = Pubkey::from_base58(multisig).map_err(|e| JsError::new(&e.to_string()))?;
@@ -704,7 +707,10 @@ impl WasmSigner {
 
         let signed = self
             .inner
-            .sign_multisig_cancel(MultisigCancel::new(multisig, proposal_id as u64), nonce_val)
+            .sign_multisig_cancel(
+                MultisigCancel::new(multisig, parse_proposal_id(proposal_id.as_f64())?),
+                nonce_val,
+            )
             .map_err(|e| JsError::new(&e.to_string()))?;
 
         to_js_value(&signed).map_err(|e| JsError::new(&e.to_string()))
@@ -715,7 +721,7 @@ impl WasmSigner {
     pub fn sign_multisig_execute(
         &mut self,
         multisig: &str,
-        proposal_id: f64,
+        #[wasm_bindgen(unchecked_param_type = "number")] proposal_id: JsValue,
         nonce: Option<String>,
     ) -> Result<JsValue, JsError> {
         let multisig = Pubkey::from_base58(multisig).map_err(|e| JsError::new(&e.to_string()))?;
@@ -724,7 +730,7 @@ impl WasmSigner {
         let signed = self
             .inner
             .sign_multisig_execute(
-                MultisigExecute::new(multisig, proposal_id as u64),
+                MultisigExecute::new(multisig, parse_proposal_id(proposal_id.as_f64())?),
                 nonce_val,
             )
             .map_err(|e| JsError::new(&e.to_string()))?;
@@ -1393,6 +1399,23 @@ fn f64_to_u64(value: f64, key: &str) -> Result<u64, JsError> {
     Ok(value as u64)
 }
 
+fn parse_proposal_id(value: Option<f64>) -> Result<u64, JsError> {
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    value
+        .filter(|value| (0.0..=MAX_SAFE_INTEGER).contains(value) && value.fract() == 0.0)
+        .map(|value| value as u64)
+        .ok_or_else(|| js_err("proposal ID must be a non-negative safe JavaScript integer"))
+}
+
+fn json_proposal_id(payload: &serde_json::Map<String, JsonValue>) -> Result<u64, JsError> {
+    parse_proposal_id(
+        payload
+            .get("p")
+            .or_else(|| payload.get("proposalId"))
+            .and_then(JsonValue::as_f64),
+    )
+}
+
 fn json_pubkey(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Result<Pubkey, JsError> {
     Pubkey::from_base58(json_str(obj, key)?).map_err(|e| js_err(e.to_string()))
 }
@@ -1830,28 +1853,28 @@ fn parse_action_value(value: JsonValue) -> Result<Action, JsError> {
             let p = json_obj(payload, tag)?;
             Ok(Action::MultisigApprove(MultisigApprove::new(
                 json_pubkey(p, "m").or_else(|_| json_pubkey(p, "multisig"))?,
-                json_u64(p, "p", p.get("proposalId").and_then(JsonValue::as_u64))?,
+                json_proposal_id(p)?,
             )))
         }
         "msr" | "multisigReject" => {
             let p = json_obj(payload, tag)?;
             Ok(Action::MultisigReject(MultisigReject::new(
                 json_pubkey(p, "m").or_else(|_| json_pubkey(p, "multisig"))?,
-                json_u64(p, "p", p.get("proposalId").and_then(JsonValue::as_u64))?,
+                json_proposal_id(p)?,
             )))
         }
         "msc" | "multisigCancel" => {
             let p = json_obj(payload, tag)?;
             Ok(Action::MultisigCancel(MultisigCancel::new(
                 json_pubkey(p, "m").or_else(|_| json_pubkey(p, "multisig"))?,
-                json_u64(p, "p", p.get("proposalId").and_then(JsonValue::as_u64))?,
+                json_proposal_id(p)?,
             )))
         }
         "mse" | "multisigExecute" => {
             let p = json_obj(payload, tag)?;
             Ok(Action::MultisigExecute(MultisigExecute::new(
                 json_pubkey(p, "m").or_else(|_| json_pubkey(p, "multisig"))?,
-                json_u64(p, "p", p.get("proposalId").and_then(JsonValue::as_u64))?,
+                json_proposal_id(p)?,
             )))
         }
         "msu" | "updateMultisigPolicy" => {
@@ -2773,7 +2796,7 @@ pub fn wasm_prepare_multisig_propose(
 #[wasm_bindgen(js_name = prepareMultisigApprove)]
 pub fn wasm_prepare_multisig_approve(
     multisig: &str,
-    proposal_id: f64,
+    #[wasm_bindgen(unchecked_param_type = "number")] proposal_id: JsValue,
     options: JsValue,
 ) -> Result<WasmPreparedMessage, JsError> {
     let opts: PrepareOptions =
@@ -2789,7 +2812,7 @@ pub fn wasm_prepare_multisig_approve(
     let nonce = parse_optional_nonce(opts.nonce)?;
 
     let prepared = prepare_multisig_approve(
-        MultisigApprove::new(multisig, proposal_id as u64),
+        MultisigApprove::new(multisig, parse_proposal_id(proposal_id.as_f64())?),
         opts.signature_domain,
         &account,
         signer.as_ref(),
@@ -2804,7 +2827,7 @@ pub fn wasm_prepare_multisig_approve(
 #[wasm_bindgen(js_name = prepareMultisigReject)]
 pub fn wasm_prepare_multisig_reject(
     multisig: &str,
-    proposal_id: f64,
+    #[wasm_bindgen(unchecked_param_type = "number")] proposal_id: JsValue,
     options: JsValue,
 ) -> Result<WasmPreparedMessage, JsError> {
     let opts: PrepareOptions =
@@ -2820,7 +2843,7 @@ pub fn wasm_prepare_multisig_reject(
     let nonce = parse_optional_nonce(opts.nonce)?;
 
     let prepared = prepare_multisig_reject(
-        MultisigReject::new(multisig, proposal_id as u64),
+        MultisigReject::new(multisig, parse_proposal_id(proposal_id.as_f64())?),
         opts.signature_domain,
         &account,
         signer.as_ref(),
@@ -2835,7 +2858,7 @@ pub fn wasm_prepare_multisig_reject(
 #[wasm_bindgen(js_name = prepareMultisigCancel)]
 pub fn wasm_prepare_multisig_cancel(
     multisig: &str,
-    proposal_id: f64,
+    #[wasm_bindgen(unchecked_param_type = "number")] proposal_id: JsValue,
     options: JsValue,
 ) -> Result<WasmPreparedMessage, JsError> {
     let opts: PrepareOptions =
@@ -2851,7 +2874,7 @@ pub fn wasm_prepare_multisig_cancel(
     let nonce = parse_optional_nonce(opts.nonce)?;
 
     let prepared = prepare_multisig_cancel(
-        MultisigCancel::new(multisig, proposal_id as u64),
+        MultisigCancel::new(multisig, parse_proposal_id(proposal_id.as_f64())?),
         opts.signature_domain,
         &account,
         signer.as_ref(),
@@ -2866,7 +2889,7 @@ pub fn wasm_prepare_multisig_cancel(
 #[wasm_bindgen(js_name = prepareMultisigExecute)]
 pub fn wasm_prepare_multisig_execute(
     multisig: &str,
-    proposal_id: f64,
+    #[wasm_bindgen(unchecked_param_type = "number")] proposal_id: JsValue,
     options: JsValue,
 ) -> Result<WasmPreparedMessage, JsError> {
     let opts: PrepareOptions =
@@ -2882,7 +2905,7 @@ pub fn wasm_prepare_multisig_execute(
     let nonce = parse_optional_nonce(opts.nonce)?;
 
     let prepared = prepare_multisig_execute(
-        MultisigExecute::new(multisig, proposal_id as u64),
+        MultisigExecute::new(multisig, parse_proposal_id(proposal_id.as_f64())?),
         opts.signature_domain,
         &account,
         signer.as_ref(),
