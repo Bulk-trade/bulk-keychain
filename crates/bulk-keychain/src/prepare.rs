@@ -813,7 +813,7 @@ fn action_to_json(action: &Action) -> Result<Vec<serde_json::Value>> {
     }
 }
 
-fn order_item_to_json(item: &OrderItem) -> Result<serde_json::Value> {
+pub(crate) fn order_item_to_json(item: &OrderItem) -> Result<serde_json::Value> {
     match item {
         OrderItem::Order(order) => match &order.order_type {
             OrderType::Limit { tif } => {

@@ -1,6 +1,7 @@
 //! Transaction signing.
 
 use crate::order_id::compute_order_item_id_at_index;
+use crate::prepare::order_item_to_json;
 use crate::sdk_compat::serialize_for_sdk_signing;
 use crate::types::*;
 use crate::{Error, Keypair, NonceManager, Result};
@@ -683,10 +684,7 @@ impl Signer {
 
     fn action_to_json(&self, action: &Action) -> Result<Vec<serde_json::Value>> {
         match action {
-            Action::Order { orders } => orders
-                .iter()
-                .map(|item| self.order_item_to_json(item))
-                .collect(),
+            Action::Order { orders } => orders.iter().map(order_item_to_json).collect(),
             Action::Faucet(faucet) => {
                 let mut faucet_obj = json!({ "u": faucet.user.to_base58() });
                 if let Some(amount) = faucet.amount {
@@ -840,167 +838,6 @@ impl Signer {
                 Ok(vec![json!({ "liq": liquidator_config_to_json(config) })])
             }
         }
-    }
-
-    fn order_item_to_json(&self, item: &OrderItem) -> Result<serde_json::Value> {
-        match item {
-            OrderItem::Order(order) => match &order.order_type {
-                OrderType::Limit { tif } => {
-                    let tif_str = match tif {
-                        TimeInForce::Gtc => "GTC",
-                        TimeInForce::Ioc => "IOC",
-                        TimeInForce::Alo => "ALO",
-                    };
-                    let mut body = json!({
-                        "c": order.symbol,
-                        "b": order.is_buy,
-                        "px": order.price,
-                        "sz": order.size,
-                        "tif": tif_str,
-                        "r": order.reduce_only,
-                        "i": order.iso
-                    });
-                    if let Some(commission) = order.commission {
-                        body["builderCode"] = json!({
-                            "to": commission.to.to_base58(),
-                            "fee": commission.fee
-                        });
-                    }
-                    Ok(json!({ "l": body }))
-                }
-                OrderType::Trigger {
-                    is_market,
-                    trigger_px: _,
-                } => {
-                    if !is_market {
-                        return Err(Error::InvalidOrder(
-                            "trigger orders are not supported by BULK API; use market".to_string(),
-                        ));
-                    }
-                    let mut body = json!({
-                        "c": order.symbol,
-                        "b": order.is_buy,
-                        "sz": order.size,
-                        "r": order.reduce_only,
-                        "i": order.iso
-                    });
-                    if let Some(commission) = order.commission {
-                        body["builderCode"] = json!({
-                            "to": commission.to.to_base58(),
-                            "fee": commission.fee
-                        });
-                    }
-                    if let Some(slippage) = order.slippage {
-                        body["slippage"] = json!(slippage);
-                    }
-                    Ok(json!({ "m": body }))
-                }
-            },
-            OrderItem::Modify(modify) => Ok(json!({
-                "mod": {
-                    "oid": modify.order_id.to_base58(),
-                    "c": modify.symbol,
-                    "sz": modify.amount
-                }
-            })),
-            OrderItem::Cancel(cancel) => Ok(json!({
-                "cx": {
-                    "c": cancel.symbol,
-                    "oid": cancel.order_id.to_base58()
-                }
-            })),
-            OrderItem::CancelAll(cancel_all) => Ok(json!({
-                "cxa": {
-                    "c": cancel_all.symbols
-                }
-            })),
-            OrderItem::Stop(stop) => {
-                let mut body = json!({
-                    "c": stop.symbol,
-                    "d": stop.is_buy,
-                    "sz": stop.size,
-                    "tr": stop.trigger_price,
-                    "lim": stop.limit_price,
-                    "i": stop.iso
-                });
-                add_builder_code(&mut body, stop.commission);
-                Ok(json!({ "st": body }))
-            }
-            OrderItem::TakeProfit(tp) => {
-                let mut body = json!({
-                    "c": tp.symbol,
-                    "d": tp.is_buy,
-                    "sz": tp.size,
-                    "tr": tp.trigger_price,
-                    "lim": tp.limit_price,
-                    "i": tp.iso
-                });
-                add_builder_code(&mut body, tp.commission);
-                Ok(json!({ "tp": body }))
-            }
-            OrderItem::RangeOco(rng) => {
-                let mut body = json!({
-                    "c": rng.symbol,
-                    "d": rng.is_buy,
-                    "sz": rng.size,
-                    "pmin": rng.collar_min,
-                    "pmax": rng.collar_max,
-                    "lmin": rng.limit_min,
-                    "lmax": rng.limit_max,
-                    "i": rng.iso
-                });
-                add_builder_code(&mut body, rng.commission);
-                Ok(json!({ "rng": body }))
-            }
-            OrderItem::TriggerBasket(trig) => {
-                let nested: Result<Vec<_>> = trig
-                    .actions
-                    .iter()
-                    .map(|a| self.order_item_to_json(a))
-                    .collect();
-                Ok(json!({
-                    "trig": {
-                        "c": trig.symbol,
-                        "d": trig.is_buy,
-                        "tr": trig.trigger_price,
-                        "actions": nested?
-                    }
-                }))
-            }
-            OrderItem::OnFill(of) => {
-                let trigger = self.order_item_to_json(&of.trigger)?;
-                let actions: Result<Vec<_>> = of
-                    .actions
-                    .iter()
-                    .map(|a| self.order_item_to_json(a))
-                    .collect();
-                Ok(json!({
-                    "of": {
-                        "trigger": trigger,
-                        "actions": actions?
-                    }
-                }))
-            }
-            OrderItem::TrailingStop(trl) => {
-                let mut body = json!({
-                    "c": trl.symbol,
-                    "b": trl.is_buy,
-                    "sz": trl.size,
-                    "trb": trl.trail_bps,
-                    "stb": trl.step_bps,
-                    "lim": trl.limit_price,
-                    "i": trl.iso
-                });
-                add_builder_code(&mut body, trl.commission);
-                Ok(json!({ "trl": body }))
-            }
-        }
-    }
-}
-
-fn add_builder_code(body: &mut serde_json::Value, commission: Option<Commission>) {
-    if let Some(commission) = commission {
-        body["builderCode"] = json!({ "to": commission.to.to_base58(), "fee": commission.fee });
     }
 }
 
