@@ -153,7 +153,7 @@ impl Signer {
         let actions = self.action_to_json(action)?;
 
         Ok(SignedTransaction {
-            version: 12,
+            version: crate::sdk_compat::SIGNING_VERSION,
             actions,
             nonce,
             account: account.to_base58(),
@@ -242,7 +242,7 @@ impl Signer {
         let actions = self.action_to_json(&action)?;
 
         Ok(SignedTransaction {
-            version: 12,
+            version: crate::sdk_compat::SIGNING_VERSION,
             actions,
             nonce,
             account: account.to_base58(),
@@ -634,7 +634,7 @@ impl Signer {
         let actions = self.action_to_json(&action)?;
 
         Ok(SignedTransaction {
-            version: 12,
+            version: crate::sdk_compat::SIGNING_VERSION,
             actions,
             nonce,
             account: account.to_base58(),

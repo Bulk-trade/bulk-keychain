@@ -184,9 +184,26 @@ test('multisig proposal IDs must be non-negative safe integers', () => {
       const error = /proposal ID must be a non-negative safe JavaScript integer/;
       assert.throws(() => w[`prepareMultisig${method}`](multisig, id, options), error);
       assert.throws(() => signer[`signMultisig${method}`](multisig, id, nonce), error);
-      assert.throws(() => w.prepareActionGroup([{[tag]:{m:multisig,p:id}}], options), error);
+      const compactError = typeof id === 'number' && !Number.isFinite(id) ? /action numbers must be finite/ : error;
+      assert.throws(() => w.prepareActionGroup([{[tag]:{m:multisig,p:id}}], options), compactError);
     }
   }
+});
+
+test('non-finite JavaScript prices fail before compact or friendly signing', () => {
+  const options = {signatureDomain:'devnet',account:key.pubkey,nonce};
+  const compact = {c:'BTC-USD',d:false,sz:1,tr:90};
+  const friendly = {type:'stop',symbol:'BTC-USD',isBuy:false,size:1,triggerPrice:90};
+  for (const price of [NaN, Infinity, -Infinity]) {
+    const onFill = {of:{trigger:{l:{c:'BTC-USD',b:true,px:100,sz:1,tif:'GTC'}},actions:[{st:{...compact,lim:price}}]}};
+    assert.throws(() => w.prepareActionGroup([{st:{...compact,lim:price}}], options), /finite/);
+    assert.throws(() => w.prepareMultisigPropose(key.pubkey, [onFill], options), /finite/);
+    assert.throws(() => signer.sign({...friendly,limitPrice:price}, nonce), /finite/);
+  }
+  assert.deepEqual(
+    w.prepareActionGroup([{st:{...compact,lim:null}}], options).messageBytes,
+    w.prepareOrder(friendly, options).messageBytes,
+  );
 });
 
 test('typed Solana instruction byte arrays and account objects stay unchanged', () => {

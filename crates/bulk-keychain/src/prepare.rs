@@ -130,7 +130,7 @@ pub fn prepare_actions(
     };
 
     Ok(PreparedMessage {
-        version: 12,
+        version: crate::sdk_compat::SIGNING_VERSION,
         message_bytes,
         order_id,
         order_ids,
@@ -429,7 +429,7 @@ pub fn prepare_action(
     let order_ids = compute_action_order_ids(action, nonce, account);
 
     Ok(PreparedMessage {
-        version: 12,
+        version: crate::sdk_compat::SIGNING_VERSION,
         message_bytes,
         order_id,
         order_ids,
@@ -542,7 +542,7 @@ fn prepare_single_item(
     let actions = action_to_json(&action)?;
 
     Ok(PreparedMessage {
-        version: 12,
+        version: crate::sdk_compat::SIGNING_VERSION,
         message_bytes,
         order_id,
         order_ids: None,
@@ -577,6 +577,15 @@ pub(crate) fn finalize_with_message(
     if prepared.actions.is_empty() {
         return Err(Error::EmptyOrders);
     }
+    let body = prepared
+        .message_bytes
+        .strip_prefix(&crate::sdk_compat::SIGNING_VERSION.to_le_bytes())
+        .filter(|_| prepared.version == crate::sdk_compat::SIGNING_VERSION)
+        .ok_or_else(|| {
+            Error::SigningFailed(
+                "prepared transaction version does not match V12 signing bytes".into(),
+            )
+        })?;
     let signature_bytes = bs58::decode(signature)
         .into_vec()
         .map_err(|_| Error::SigningFailed("signature must be base58".into()))?;
@@ -584,11 +593,10 @@ pub(crate) fn finalize_with_message(
         .map_err(|_| Error::InvalidSignatureLength(signature_bytes.len()))?;
     let account = Pubkey::from_base58(&prepared.account)?;
     let signer = Pubkey::from_base58(&prepared.signer)?;
-    let suffix = prepared
-        .message_bytes
+    let suffix = body
         .len()
         .checked_sub(41)
-        .and_then(|offset| prepared.message_bytes.get(offset..))
+        .and_then(|offset| body.get(offset..))
         .ok_or_else(|| {
             Error::SigningFailed("prepared message is missing its signing suffix".into())
         })?;

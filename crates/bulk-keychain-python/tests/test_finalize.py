@@ -9,6 +9,31 @@ from bulk_keychain import (
 )
 
 class FinalizationTests(unittest.TestCase):
+    def test_order_fields_reject_invalid_values_before_signing(self):
+        key = Keypair(bytes([1]) * 32)
+        signer = Signer(key, "devnet")
+        order = {
+            "type": "order", "symbol": "BTC-USD", "is_buy": True,
+            "price": 100.0, "size": 1.0, "reduce_only": True,
+        }
+        self.assertTrue(signer.sign(order, nonce=42)["actions"][0]["l"]["r"])
+        for field, value in [("reduce_only", "true"), ("iso", "false")]:
+            with self.subTest(field=field), self.assertRaises(TypeError):
+                signer.sign({**order, field: value}, nonce=42)
+        for size in (0, -1, 1e-9, float("inf")):
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, "fixed-point range"):
+                prepare_order({**order, "size": size}, "devnet", key.pubkey, nonce=42)
+
+        stop = {
+            "type": "stop", "symbol": "BTC-USD", "is_buy": False,
+            "size": 1.0, "trigger_price": 90.0, "limit_price": None,
+        }
+        self.assertIsNone(signer.sign(stop, nonce=42)["actions"][0]["st"]["lim"])
+        with self.assertRaisesRegex(ValueError, "limit price must be finite"):
+            signer.sign({**stop, "limit_price": float("nan")}, nonce=42)
+        with self.assertRaises(TypeError):
+            signer.sign({"type": "cancel_all", "symbols": 1}, nonce=42)
+
     def test_v12_version_precedes_actions_in_signed_output(self):
         key = Keypair(bytes([1]) * 32)
         signer = Signer(key, "devnet")

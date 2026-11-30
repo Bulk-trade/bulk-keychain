@@ -24,6 +24,15 @@ test('signPrepared enforces the signer network domain', () => {
   assert.equal(finalizePreparedTransaction(mainnet, signer.signBytes(mainnet.messageBytes)).nonce, '42');
 });
 
+test('finalization requires the V12 signing header and matching version', () => {
+  assert.throws(() => finalizePreparedTransaction({...prepared, version:11}, signature), /version/);
+  assert.throws(() => signer.signPrepared({...prepared, version:11}), /version/);
+  const v11Bytes = Buffer.from(prepared.messageBytes);
+  v11Bytes.writeUInt32LE(11);
+  const v11Signature = signer.signBytes(v11Bytes);
+  assert.throws(() => finalizePreparedTransaction({...prepared, messageBytes:v11Bytes}, v11Signature), /version/);
+});
+
 test('direct signing preserves onFill and matches the prepared signature', () => {
   const order = {
     type: 'order', symbol: 'BTC-USD', isBuy: true, price: 100, size: 1,

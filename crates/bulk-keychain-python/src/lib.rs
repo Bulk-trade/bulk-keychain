@@ -765,11 +765,13 @@ fn parse_order_item_fields(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
                 .extract()?;
             let reduce_only: bool = dict
                 .get_item("reduce_only")?
-                .map(|v| v.extract().unwrap_or(false))
+                .map(|value| value.extract())
+                .transpose()?
                 .unwrap_or(false);
             let iso: bool = dict
                 .get_item("iso")?
-                .map(|v| v.extract().unwrap_or(false))
+                .map(|value| value.extract())
+                .transpose()?
                 .unwrap_or(false);
 
             let order_type = if let Some(ot) = dict.get_item("order_type")? {
@@ -783,7 +785,8 @@ fn parse_order_item_fields(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
                     "limit" => {
                         let tif_str: String = ot_dict
                             .get_item("tif")?
-                            .map(|v| v.extract().unwrap_or("GTC".to_string()))
+                            .map(|value| value.extract())
+                            .transpose()?
                             .unwrap_or_else(|| "GTC".to_string());
                         let tif = match tif_str.to_uppercase().as_str() {
                             "GTC" => TimeInForce::Gtc,
@@ -801,11 +804,13 @@ fn parse_order_item_fields(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
                     "trigger" | "market" => {
                         let is_market: bool = ot_dict
                             .get_item("is_market")?
-                            .map(|v| v.extract().unwrap_or(true))
+                            .map(|value| value.extract())
+                            .transpose()?
                             .unwrap_or(true);
                         let trigger_px: f64 = ot_dict
                             .get_item("trigger_px")?
-                            .map(|v| v.extract().unwrap_or(0.0))
+                            .map(|value| value.extract())
+                            .transpose()?
                             .unwrap_or(0.0);
                         OrderType::Trigger {
                             is_market,
@@ -899,7 +904,8 @@ fn parse_order_item_fields(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
         "cancel_all" => {
             let symbols: Vec<String> = dict
                 .get_item("symbols")?
-                .map(|v| v.extract().unwrap_or_default())
+                .map(|value| value.extract())
+                .transpose()?
                 .unwrap_or_default();
 
             Ok(OrderItem::CancelAll(CancelAll::for_symbols(symbols)))
@@ -923,11 +929,14 @@ fn parse_order_item_fields(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
                 .extract()?;
             let limit_price: f64 = dict
                 .get_item("limit_price")?
-                .map(|v| v.extract().unwrap_or(f64::NAN))
+                .filter(|value| !value.is_none())
+                .map(|value| parse_order_limit(&value))
+                .transpose()?
                 .unwrap_or(f64::NAN);
             let iso: bool = dict
                 .get_item("iso")?
-                .map(|v| v.extract().unwrap_or(false))
+                .map(|value| value.extract())
+                .transpose()?
                 .unwrap_or(false);
             Ok(OrderItem::Stop(Stop {
                 symbol,
@@ -962,11 +971,14 @@ fn parse_order_item_fields(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
                 .extract()?;
             let limit_price: f64 = dict
                 .get_item("limit_price")?
-                .map(|v| v.extract().unwrap_or(f64::NAN))
+                .filter(|value| !value.is_none())
+                .map(|value| parse_order_limit(&value))
+                .transpose()?
                 .unwrap_or(f64::NAN);
             let iso: bool = dict
                 .get_item("iso")?
-                .map(|v| v.extract().unwrap_or(false))
+                .map(|value| value.extract())
+                .transpose()?
                 .unwrap_or(false);
             Ok(OrderItem::TakeProfit(TakeProfit {
                 symbol,
@@ -1005,15 +1017,20 @@ fn parse_order_item_fields(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
                 .extract()?;
             let limit_min: f64 = dict
                 .get_item("lmin")?
-                .map(|v| v.extract().unwrap_or(f64::NAN))
+                .filter(|value| !value.is_none())
+                .map(|value| parse_order_limit(&value))
+                .transpose()?
                 .unwrap_or(f64::NAN);
             let limit_max: f64 = dict
                 .get_item("lmax")?
-                .map(|v| v.extract().unwrap_or(f64::NAN))
+                .filter(|value| !value.is_none())
+                .map(|value| parse_order_limit(&value))
+                .transpose()?
                 .unwrap_or(f64::NAN);
             let iso: bool = dict
                 .get_item("iso")?
-                .map(|v| v.extract().unwrap_or(false))
+                .map(|value| value.extract())
+                .transpose()?
                 .unwrap_or(false);
             Ok(OrderItem::RangeOco(RangeOco {
                 symbol,
@@ -1103,11 +1120,15 @@ fn parse_order_item_fields(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
                 .get_item("step_bps")?
                 .ok_or_else(|| PyValueError::new_err("Missing 'step_bps'"))?
                 .extract()?;
-            let limit_price: Option<f64> =
-                dict.get_item("limit_price")?.and_then(|v| v.extract().ok());
+            let limit_price = dict
+                .get_item("limit_price")?
+                .filter(|value| !value.is_none())
+                .map(|value| parse_order_limit(&value))
+                .transpose()?;
             let iso: bool = dict
                 .get_item("iso")?
-                .map(|v| v.extract().unwrap_or(false))
+                .map(|value| value.extract())
+                .transpose()?
                 .unwrap_or(false);
             Ok(OrderItem::TrailingStop(TrailingStop {
                 symbol,
@@ -1129,6 +1150,14 @@ fn parse_order_item_fields(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
             item_type
         ))),
     }
+}
+
+fn parse_order_limit(value: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let limit: f64 = value.extract()?;
+    if !limit.is_finite() {
+        return Err(PyValueError::new_err("limit price must be finite"));
+    }
+    Ok(limit)
 }
 
 fn parse_order_item_for_id(obj: &Bound<'_, PyAny>) -> PyResult<OrderItem> {
@@ -1186,15 +1215,18 @@ fn parse_compact_order_item(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
             .extract()?;
         let reduce_only: bool = limit
             .get_item("r")?
-            .map(|v| v.extract().unwrap_or(false))
+            .map(|value| value.extract())
+            .transpose()?
             .unwrap_or(false);
         let iso: bool = limit
             .get_item("i")?
-            .map(|v| v.extract().unwrap_or(false))
+            .map(|value| value.extract())
+            .transpose()?
             .unwrap_or(false);
         let tif_str: String = limit
             .get_item("tif")?
-            .map(|v| v.extract().unwrap_or("GTC".to_string()))
+            .map(|value| value.extract())
+            .transpose()?
             .unwrap_or_else(|| "GTC".to_string());
         let tif = match tif_str.to_uppercase().as_str() {
             "GTC" => TimeInForce::Gtc,
@@ -1247,11 +1279,13 @@ fn parse_compact_order_item(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
             .extract()?;
         let reduce_only: bool = market
             .get_item("r")?
-            .map(|v| v.extract().unwrap_or(false))
+            .map(|value| value.extract())
+            .transpose()?
             .unwrap_or(false);
         let iso: bool = market
             .get_item("i")?
-            .map(|v| v.extract().unwrap_or(false))
+            .map(|value| value.extract())
+            .transpose()?
             .unwrap_or(false);
 
         return Ok(OrderItem::Order(Order {
@@ -1328,7 +1362,8 @@ fn parse_compact_order_item(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
         let cancel_all = cancel_all_obj.downcast::<PyDict>()?;
         let symbols: Vec<String> = cancel_all
             .get_item("c")?
-            .map(|v| v.extract().unwrap_or_default())
+            .map(|value| value.extract())
+            .transpose()?
             .unwrap_or_default();
         return Ok(OrderItem::CancelAll(CancelAll::for_symbols(symbols)));
     }

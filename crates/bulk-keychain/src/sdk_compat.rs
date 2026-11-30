@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const SCALE: f64 = 1e8;
+pub(crate) const SIGNING_VERSION: u32 = 12;
 
 mod serde_hash {
     use super::*;
@@ -76,16 +77,27 @@ mod serde_safe_f64 {
         val: &f64,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
+        let units = safe_f64_units(*val)?;
         if serializer.is_human_readable() {
             serializer.serialize_str(&val.to_string())
         } else {
-            let fixed = (val * SCALE).round() as u64;
-            serializer.serialize_u64(fixed)
+            serializer.serialize_u64(units)
         }
     }
 }
 
 struct SafeF64(f64);
+
+fn safe_f64_units<E: serde::ser::Error>(value: f64) -> std::result::Result<u64, E> {
+    let units = (value * SCALE).round();
+    if units >= 1.0 && units < u64::MAX as f64 {
+        Ok(units as u64)
+    } else {
+        Err(E::custom(format!(
+            "order decimal must be finite, positive, and within fixed-point range: {value}"
+        )))
+    }
+}
 
 impl Serialize for SafeF64 {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
@@ -103,11 +115,11 @@ mod serde_opt_f64 {
         match val {
             None => serializer.serialize_none(),
             Some(v) => {
+                let units = safe_f64_units(*v)?;
                 if serializer.is_human_readable() {
                     serializer.serialize_str(&v.to_string())
                 } else {
-                    let fixed = (v * SCALE).round() as u64;
-                    serializer.serialize_some(&fixed)
+                    serializer.serialize_some(&units)
                 }
             }
         }
@@ -1087,7 +1099,7 @@ pub(crate) fn serialize_actions_for_sdk_signing(
     }
 
     out.clear();
-    out.extend_from_slice(&12u32.to_le_bytes());
+    out.extend_from_slice(&SIGNING_VERSION.to_le_bytes());
     bincode::serialize_into(&mut *out, &tx_actions)
         .map_err(|e| Error::SerializationError(e.to_string()))?;
     out.extend_from_slice(&nonce.to_le_bytes());

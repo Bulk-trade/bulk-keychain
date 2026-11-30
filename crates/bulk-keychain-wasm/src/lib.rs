@@ -19,7 +19,10 @@ use bulk_keychain::{
     TimeInForce, TrailingStop, Transfer, TransferKind, TriggerBasket, UserSettings,
     WhitelistFaucet, Withdraw, WithdrawLockRecover,
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{self, MapAccess, SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 use serde_json::Value as JsonValue;
 use wasm_bindgen::prelude::*;
 
@@ -1173,7 +1176,7 @@ impl TryFrom<OrderInput> for OrderItem {
                 let is_buy = input.is_buy.ok_or("stop.isBuy is required")?;
                 let size = input.size.ok_or("stop.size is required")?;
                 let trigger_price = input.trigger_price.ok_or("stop.triggerPrice is required")?;
-                let limit_price = input.limit_price.unwrap_or(f64::NAN);
+                let limit_price = finite_limit(input.limit_price)?.unwrap_or(f64::NAN);
                 Ok(OrderItem::Stop(Stop {
                     symbol,
                     is_buy,
@@ -1192,7 +1195,7 @@ impl TryFrom<OrderInput> for OrderItem {
                 let trigger_price = input
                     .trigger_price
                     .ok_or("takeProfit.triggerPrice is required")?;
-                let limit_price = input.limit_price.unwrap_or(f64::NAN);
+                let limit_price = finite_limit(input.limit_price)?.unwrap_or(f64::NAN);
                 Ok(OrderItem::TakeProfit(TakeProfit {
                     symbol,
                     is_buy,
@@ -1210,8 +1213,8 @@ impl TryFrom<OrderInput> for OrderItem {
                 let size = input.size.ok_or("range.size is required")?;
                 let collar_min = input.pmin.ok_or("range.pmin is required")?;
                 let collar_max = input.pmax.ok_or("range.pmax is required")?;
-                let limit_min = input.lmin.unwrap_or(f64::NAN);
-                let limit_max = input.lmax.unwrap_or(f64::NAN);
+                let limit_min = finite_limit(input.lmin)?.unwrap_or(f64::NAN);
+                let limit_max = finite_limit(input.lmax)?.unwrap_or(f64::NAN);
                 Ok(OrderItem::RangeOco(RangeOco {
                     symbol,
                     is_buy,
@@ -1265,7 +1268,7 @@ impl TryFrom<OrderInput> for OrderItem {
                 let size = input.size.ok_or("trl.size is required")?;
                 let trail_bps = input.trail_bps.ok_or("trl.trailBps is required")?;
                 let step_bps = input.step_bps.ok_or("trl.stepBps is required")?;
-                let limit_price = input.limit_price;
+                let limit_price = finite_limit(input.limit_price)?;
                 Ok(OrderItem::TrailingStop(TrailingStop {
                     symbol,
                     is_buy,
@@ -1887,10 +1890,81 @@ fn parse_action_value(value: JsonValue) -> Result<Action, JsError> {
     }
 }
 
+fn finite_limit(price: Option<f64>) -> Result<Option<f64>, String> {
+    if price.is_some_and(|price| !price.is_finite()) {
+        return Err("limit price must be finite".into());
+    }
+    Ok(price)
+}
+
+// serde_json::Value normally converts non-finite JavaScript numbers to null.
+// Reject them during conversion so optional prices cannot disappear.
+struct FiniteJson(JsonValue);
+
+impl<'de> Deserialize<'de> for FiniteJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FiniteJsonVisitor;
+
+        impl<'de> Visitor<'de> for FiniteJsonVisitor {
+            type Value = FiniteJson;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("JSON with finite numbers")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(FiniteJson(value.into()))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(FiniteJson(value.into()))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(FiniteJson(value.into()))
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(value)
+                    .map(|number| FiniteJson(number.into()))
+                    .ok_or_else(|| E::custom("action numbers must be finite"))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(FiniteJson(value.into()))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FiniteJson(JsonValue::Null))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(FiniteJson(value)) = seq.next_element()? {
+                    values.push(value);
+                }
+                Ok(FiniteJson(JsonValue::Array(values)))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some((key, FiniteJson(value))) = map.next_entry()? {
+                    values.insert(key, value);
+                }
+                Ok(FiniteJson(JsonValue::Object(values)))
+            }
+        }
+
+        deserializer.deserialize_any(FiniteJsonVisitor)
+    }
+}
+
 fn parse_action_values(value: JsValue) -> Result<Vec<Action>, JsError> {
-    let raw: Vec<JsonValue> =
+    let raw: Vec<FiniteJson> =
         serde_wasm_bindgen::from_value(value).map_err(|e| js_err(e.to_string()))?;
-    raw.into_iter().map(parse_action_value).collect()
+    raw.into_iter()
+        .map(|FiniteJson(value)| parse_action_value(value))
+        .collect()
 }
 
 // ============================================================================
