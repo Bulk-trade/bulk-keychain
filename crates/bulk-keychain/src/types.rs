@@ -1162,6 +1162,17 @@ impl MultisigPropose {
             proposal_lifetime_secs: None,
         }
     }
+
+    pub(crate) fn to_action_json(&self, actions: Vec<serde_json::Value>) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "m": self.multisig.to_base58(),
+            "a": actions,
+        });
+        if let Some(lifetime) = self.proposal_lifetime_secs {
+            body["l"] = serde_json::json!(lifetime);
+        }
+        serde_json::json!({ "msp": body })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

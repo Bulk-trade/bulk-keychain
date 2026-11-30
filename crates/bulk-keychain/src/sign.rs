@@ -790,12 +790,7 @@ impl Signer {
                 for inner in &action.actions {
                     inner_actions.extend(self.action_to_json(inner)?);
                 }
-                Ok(vec![json!({
-                    "msp": {
-                        "m": action.multisig.to_base58(),
-                        "a": inner_actions,
-                    }
-                })])
+                Ok(vec![action.to_action_json(inner_actions)])
             }
             Action::MultisigApprove(action) => Ok(vec![json!({
                 "msa": {

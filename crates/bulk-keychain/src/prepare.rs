@@ -761,12 +761,7 @@ fn action_to_json(action: &Action) -> Result<Vec<serde_json::Value>> {
             for inner in &action.actions {
                 inner_actions.extend(action_to_json(inner)?);
             }
-            Ok(vec![json!({
-                "msp": {
-                    "m": action.multisig.to_base58(),
-                    "a": inner_actions,
-                }
-            })])
+            Ok(vec![action.to_action_json(inner_actions)])
         }
         Action::MultisigApprove(action) => Ok(vec![json!({
             "msa": {

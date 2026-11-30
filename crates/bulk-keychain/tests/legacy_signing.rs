@@ -1,6 +1,45 @@
 use bulk_keychain::*;
 
 #[test]
+fn v12_multisig_proposal_json_preserves_custom_lifetimes() {
+    let keypair = Keypair::from_secret_key(&[9; 32]).unwrap();
+    let account = keypair.pubkey();
+    let mut signer = Signer::new(keypair, SignatureDomain::Devnet);
+    let multisig = Pubkey::from_bytes([2; 32]);
+    let transfer = Action::Transfer(Transfer::internal(multisig, account, 10.25));
+    let inner = MultisigPropose {
+        proposal_lifetime_secs: Some(1800),
+        ..MultisigPropose::new(multisig, vec![transfer])
+    };
+    let proposal = MultisigPropose::new(multisig, vec![inner.into()]);
+    for lifetime in [None, Some(3600)] {
+        let proposal = MultisigPropose {
+            proposal_lifetime_secs: lifetime,
+            ..proposal.clone()
+        };
+        let prepared = prepare_multisig_propose(
+            proposal.clone(),
+            SignatureDomain::Devnet,
+            &account,
+            None,
+            Some(42),
+        )
+        .unwrap();
+        let signed = signer.sign_multisig_propose(proposal, Some(42)).unwrap();
+        assert_eq!(signed.actions, prepared.actions);
+        let body = &signed.actions[0]["msp"];
+        assert_eq!(
+            body.get("l").and_then(serde_json::Value::as_u64),
+            lifetime.map(u64::from)
+        );
+        if lifetime.is_none() {
+            assert!(body.get("l").is_none());
+        }
+        assert_eq!(body["a"][0]["msp"]["l"], 1800);
+    }
+}
+
+#[test]
 fn v12_multisig_policy_update_inside_proposal_matches_sdk_signatures() {
     let keypair = Keypair::from_secret_key(&[9; 32]).unwrap();
     let account = keypair.pubkey();
