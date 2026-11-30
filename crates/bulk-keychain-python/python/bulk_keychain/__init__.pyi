@@ -51,6 +51,7 @@ class OrderItem(TypedDict):
     size: float
     reduce_only: NotRequired[bool]
     iso: NotRequired[bool]
+    iso_account: NotRequired[str]
     builder_code: NotRequired[BuilderCodeInput]
     order_type: NotRequired[OrderType]
     client_id: NotRequired[str]
@@ -388,6 +389,7 @@ def compute_order_id_from_order(
     Supports simplified order objects (`{"type": "order", ...}`) and compact
     API order objects (`{"l": {...}}` / `{"m": {...}}`).
 
+    Pass the resolved isolated lane address as account for an isolated order.
     Returns None for non-order actions.
     """
     ...

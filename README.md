@@ -171,7 +171,7 @@ API JSON uses `builderCode` on orders and `abc`/`rbc` approval actions. When
 
 ## Pre-computed Order ID
 
-Single-order transactions include an optional pre-computed order ID that matches BULK's network order ID generation. This lets you know the order ID **before** the node responds - useful for optimistic tracking.
+Single orders can include a pre-computed order ID for optimistic tracking. For an isolated order, set `iso: true` and `isoAccount` in Node or WASM, or set `iso: True` and `iso_account` in Python. In Rust, call `order.with_iso_account(lane)`. Supply the resolved isolated lane for that market and parent account. Use the exchange-returned ID when the lane address is unavailable.
 
 Transaction signatures use canonical BULK-SDK bytes:
 
@@ -199,7 +199,7 @@ println!("Order ID: {:?}", signed.order_id);
 
 ### Without Signer/Private Key
 
-You can compute an order ID directly from order fields + nonce + account:
+You can compute an order ID directly from the order fields, nonce, and execution account. Pass the trading account for cross-margin orders and the resolved lane address for isolated orders.
 
 ```rust
 use bulk_keychain::{
@@ -229,6 +229,7 @@ order_id_compact = compute_order_id_from_order(
 ```
 
 For multi-order transactions (`signGroup` / grouped batches), optional `order_ids` are available when batch order ID computation is enabled.
+The list contains the available predictions in action order. The hash uses the original action index.
 
 ### Enable Batch Order IDs (Optional)
 
@@ -259,7 +260,7 @@ println!("Order IDs: {:?}", grouped.order_ids);
 
 Order IDs are derived from canonical BULK-SDK bytes for a single order action:
 
-`order_id = SHA256(seqno_le + bincode(single_action) + account_bytes + nonce_le)` (base58)
+`order_id = SHA256(seqno_le + bincode(single_action) + execution_account_bytes + nonce_le)` (base58)
 
 Notes:
 - `seqno` is the action index inside the transaction (auto-indexed for grouped txs, `0` for single-order txs)

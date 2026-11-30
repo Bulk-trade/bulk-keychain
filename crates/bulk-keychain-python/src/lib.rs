@@ -806,6 +806,15 @@ fn parse_order_item(obj: &Bound<'_, PyAny>) -> PyResult<OrderItem> {
                 size,
                 reduce_only,
                 iso,
+                iso_account: dict
+                    .get_item("iso_account")?
+                    .filter(|value| !value.is_none())
+                    .map(|value| {
+                        let address = value.extract::<String>()?;
+                        Pubkey::from_base58(&address)
+                            .map_err(|e| PyValueError::new_err(e.to_string()))
+                    })
+                    .transpose()?,
                 order_type,
                 client_id,
                 commission: {
@@ -1173,6 +1182,7 @@ fn parse_compact_order_item(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
             size,
             reduce_only,
             iso,
+            iso_account: None,
             order_type: OrderType::Limit { tif },
             client_id,
             commission: {
@@ -1217,6 +1227,7 @@ fn parse_compact_order_item(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
             size,
             reduce_only,
             iso,
+            iso_account: None,
             order_type: OrderType::Trigger {
                 is_market: true,
                 trigger_px: 0.0,
@@ -1388,6 +1399,7 @@ fn compute_order_id(wincode_bytes: &[u8]) -> String {
 /// - Simplified shape: {"type": "order", ...}
 /// - Compact API shape: {"l": {...}} / {"m": {...}}
 ///
+/// Pass the resolved isolated lane address as `account` for an isolated order.
 /// Returns `None` for non-order actions (cancel/modify/cancel-all).
 #[pyfunction]
 #[pyo3(signature = (order, nonce, account))]

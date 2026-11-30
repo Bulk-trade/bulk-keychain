@@ -710,6 +710,9 @@ pub struct OrderInput {
     pub size: Option<f64>,
     pub reduce_only: Option<bool>,
     pub iso: Option<bool>,
+    /// Resolved isolated lane address for order ID prediction.
+    #[serde(rename = "isoAccount")]
+    pub iso_account: Option<String>,
     #[napi(js_name = "builderCode")]
     #[serde(rename = "builderCode")]
     pub builder_code: Option<BuilderCodeInput>,
@@ -969,6 +972,12 @@ impl TryFrom<OrderInput> for OrderItem {
                     size,
                     reduce_only,
                     iso,
+                    iso_account: input
+                        .iso_account
+                        .as_deref()
+                        .map(Pubkey::from_base58)
+                        .transpose()
+                        .map_err(|e| Error::from_reason(format!("Invalid isoAccount: {e}")))?,
                     order_type,
                     client_id: None,
                     commission: parse_builder_code(input.builder_code)?,

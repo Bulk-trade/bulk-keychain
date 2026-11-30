@@ -1,6 +1,6 @@
 //! Message preparation for external wallet signing.
 
-use crate::order_id::compute_order_item_id_at_index;
+use crate::order_id::predict_order_item_id_at_index;
 use crate::sdk_compat::{serialize_actions_for_sdk_signing, serialize_for_sdk_signing};
 use crate::types::*;
 use crate::{Error, Result};
@@ -109,7 +109,7 @@ pub fn prepare_actions(
         let action_index = wire_actions.len() as u32;
         if let Action::Order { orders } = action {
             for (offset, order) in orders.iter().enumerate() {
-                if let Some(id) = compute_order_item_id_at_index(
+                if let Some(id) = predict_order_item_id_at_index(
                     order,
                     action_index + offset as u32,
                     nonce,
@@ -444,7 +444,7 @@ fn compute_action_order_id(action: &Action, nonce: u64, account: &Pubkey) -> Opt
     match action {
         Action::Order { orders } if orders.len() == 1 => {
             let mut scratch = Vec::with_capacity(96);
-            compute_order_item_id_at_index(&orders[0], 0, nonce, account, &mut scratch)
+            predict_order_item_id_at_index(&orders[0], 0, nonce, account, &mut scratch)
                 .map(|id| id.to_base58())
         }
         _ => None,
@@ -458,7 +458,7 @@ fn compute_action_order_ids(action: &Action, nonce: u64, account: &Pubkey) -> Op
             let mut ids = Vec::with_capacity(orders.len());
             for (idx, item) in orders.iter().enumerate() {
                 if let Some(id) =
-                    compute_order_item_id_at_index(item, idx as u32, nonce, account, &mut scratch)
+                    predict_order_item_id_at_index(item, idx as u32, nonce, account, &mut scratch)
                 {
                     ids.push(id.to_base58());
                 }
@@ -527,7 +527,7 @@ fn prepare_single_item(
     nonce: u64,
 ) -> Result<PreparedMessage> {
     let mut scratch = Vec::with_capacity(96);
-    let order_id = compute_order_item_id_at_index(&item, 0, nonce, account, &mut scratch)
+    let order_id = predict_order_item_id_at_index(&item, 0, nonce, account, &mut scratch)
         .map(|id| id.to_base58());
     let action = Action::Order { orders: vec![item] };
 
@@ -1126,8 +1126,8 @@ mod tests {
 
         assert_eq!(prepared.actions.len(), 2);
         assert!(prepared.actions[0].get("transfer").is_some());
-        assert!(prepared.actions[1].get("m").is_some());
-        assert!(prepared.order_id.is_some());
+        assert_eq!(prepared.actions[1]["m"]["i"], true);
+        assert!(prepared.order_id.is_none());
         assert!(prepared.order_ids.is_none());
     }
 

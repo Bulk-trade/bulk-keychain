@@ -14,6 +14,8 @@ export interface OrderInput {
   size?: number
   reduceOnly?: boolean
   iso?: boolean
+  /** Resolved isolated lane address for order ID prediction. */
+  isoAccount?: string
   builderCode?: BuilderCodeInput
   slippage?: number
   slSlippage?: number

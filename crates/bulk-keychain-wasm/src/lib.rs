@@ -887,6 +887,7 @@ struct OrderInput {
     size: Option<f64>,
     reduce_only: Option<bool>,
     iso: Option<bool>,
+    iso_account: Option<String>,
     builder_code: Option<BuilderCodeInput>,
     slippage: Option<f64>,
     sl_slippage: Option<f64>,
@@ -1091,6 +1092,12 @@ impl TryFrom<OrderInput> for OrderItem {
                     size,
                     reduce_only,
                     iso,
+                    iso_account: input
+                        .iso_account
+                        .as_deref()
+                        .map(Pubkey::from_base58)
+                        .transpose()
+                        .map_err(|e| format!("Invalid isoAccount: {e}"))?,
                     order_type,
                     client_id: None,
                     commission: parse_builder_code(input.builder_code)?,
@@ -1362,6 +1369,11 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
                 size: json_f64(p, "sz")?,
                 reduce_only: json_bool(p, "r", false)?,
                 iso: json_bool(p, "i", false)?,
+                iso_account: p
+                    .get("isoAccount")
+                    .filter(|value| !value.is_null())
+                    .map(|_| json_pubkey(p, "isoAccount"))
+                    .transpose()?,
                 order_type: OrderType::limit(tif),
                 client_id: p
                     .get("cloid")
@@ -1382,6 +1394,11 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
                 size: json_f64(p, "sz")?,
                 reduce_only: json_bool(p, "r", false)?,
                 iso: json_bool(p, "i", false)?,
+                iso_account: p
+                    .get("isoAccount")
+                    .filter(|value| !value.is_null())
+                    .map(|_| json_pubkey(p, "isoAccount"))
+                    .transpose()?,
                 order_type: OrderType::market(),
                 client_id: None,
                 commission: None,

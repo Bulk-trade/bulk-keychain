@@ -277,6 +277,9 @@ pub struct Order {
     /// Isolated-margin lane flag
     #[serde(rename = "i", default)]
     pub iso: bool,
+    /// Resolved isolated account for order ID prediction.
+    #[serde(skip)]
+    pub iso_account: Option<Pubkey>,
     /// Order type
     #[serde(rename = "t")]
     pub order_type: OrderType,
@@ -332,6 +335,7 @@ impl Order {
             size,
             reduce_only: false,
             iso: false,
+            iso_account: None,
             order_type: OrderType::limit(tif),
             client_id: None,
             commission: None,
@@ -348,6 +352,7 @@ impl Order {
             size,
             reduce_only: false,
             iso: false,
+            iso_account: None,
             order_type: OrderType::market(),
             client_id: None,
             commission: None,
@@ -370,6 +375,13 @@ impl Order {
     /// Set isolated-margin flag
     pub fn isolated(mut self) -> Self {
         self.iso = true;
+        self
+    }
+
+    /// Set isolated margin and supply the resolved lane for order ID prediction.
+    pub fn with_iso_account(mut self, account: Pubkey) -> Self {
+        self.iso = true;
+        self.iso_account = Some(account);
         self
     }
 

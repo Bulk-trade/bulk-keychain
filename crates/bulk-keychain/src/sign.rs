@@ -1,6 +1,6 @@
 //! Transaction signing.
 
-use crate::order_id::compute_order_item_id_at_index;
+use crate::order_id::predict_order_item_id_at_index;
 use crate::prepare::order_item_to_json;
 use crate::sdk_compat::serialize_for_sdk_signing;
 use crate::types::*;
@@ -222,7 +222,7 @@ impl Signer {
         let signer_pubkey = self.keypair.pubkey();
         let order_id = if self.compute_order_id {
             let mut scratch = Vec::with_capacity(96);
-            compute_order_item_id_at_index(&item, 0, nonce, &account, &mut scratch)
+            predict_order_item_id_at_index(&item, 0, nonce, &account, &mut scratch)
                 .map(|id| id.to_base58())
         } else {
             None
@@ -587,7 +587,7 @@ impl Signer {
         let signer_pubkey = self.keypair.pubkey();
         let order_id = if self.compute_order_id && orders.len() == 1 {
             let mut scratch = Vec::with_capacity(96);
-            compute_order_item_id_at_index(&orders[0], 0, nonce, &account, &mut scratch)
+            predict_order_item_id_at_index(&orders[0], 0, nonce, &account, &mut scratch)
                 .map(|id| id.to_base58())
         } else {
             None
@@ -597,7 +597,7 @@ impl Signer {
             let mut ids = Vec::with_capacity(orders.len());
             for (idx, item) in orders.iter().enumerate() {
                 if let Some(id) =
-                    compute_order_item_id_at_index(item, idx as u32, nonce, &account, &mut scratch)
+                    predict_order_item_id_at_index(item, idx as u32, nonce, &account, &mut scratch)
                 {
                     ids.push(id.to_base58());
                 }
@@ -644,7 +644,7 @@ impl Signer {
         match action {
             Action::Order { orders } if orders.len() == 1 => {
                 let mut scratch = Vec::with_capacity(96);
-                compute_order_item_id_at_index(&orders[0], 0, nonce, account, &mut scratch)
+                predict_order_item_id_at_index(&orders[0], 0, nonce, account, &mut scratch)
                     .map(|id| id.to_base58())
             }
             _ => None,
@@ -662,7 +662,7 @@ impl Signer {
                 let mut scratch = Vec::with_capacity(96);
                 let mut ids = Vec::with_capacity(orders.len());
                 for (idx, item) in orders.iter().enumerate() {
-                    if let Some(id) = compute_order_item_id_at_index(
+                    if let Some(id) = predict_order_item_id_at_index(
                         item,
                         idx as u32,
                         nonce,
@@ -1171,6 +1171,51 @@ mod tests {
         let order = Order::limit("BTC-USD", true, 100000.0, 0.1, TimeInForce::Gtc);
         let signed = signer.sign(order.into(), Some(1234567890)).unwrap();
         assert!(signed.order_id.is_some());
+    }
+
+    #[test]
+    fn test_sign_predicts_isolated_order_ids_from_resolved_lanes() {
+        let mut signer =
+            devnet_signer(Keypair::from_secret_key(&[9; 32]).unwrap()).with_batch_order_ids();
+        let isolated = Order::limit("BTC-USD", true, 25_000.0, 1.25, TimeInForce::Gtc).isolated();
+        let cross: OrderItem =
+            Order::limit("ETH-USD", true, 2_000.0, 0.125, TimeInForce::Gtc).into();
+
+        let unresolved = signer.sign(isolated.clone().into(), Some(42)).unwrap();
+        assert_eq!(unresolved.actions[0]["l"]["i"], true);
+        assert!(unresolved.order_id.is_none());
+
+        // SDK V12 MetaMapper resolves this BTC lane before Action::hash.
+        let lane = Pubkey::from_base58("FfMHtt44Kv3vYGs49MvRz4hJm3SGEe5iac1EK6cUhnkH").unwrap();
+        let expected_iso_id = "9jtAX1pkvB3rpNJrd53NLELXDWBV76QjYhXvvMqCLFiC";
+        let with_parent = signer
+            .sign(
+                isolated.clone().with_iso_account(signer.pubkey()).into(),
+                Some(42),
+            )
+            .unwrap();
+        assert!(with_parent.order_id.is_none());
+        let resolved: OrderItem = isolated.with_iso_account(lane).into();
+        let signed = signer.sign(resolved.clone(), Some(42)).unwrap();
+        assert_eq!(signed.signature, unresolved.signature);
+        assert_eq!(signed.actions, unresolved.actions);
+        assert_eq!(signed.order_id.as_deref(), Some(expected_iso_id));
+        assert_eq!(
+            crate::compute_order_item_id(&resolved, 42, &lane)
+                .unwrap()
+                .to_base58(),
+            expected_iso_id
+        );
+
+        let mixed = signer.sign_group(vec![resolved, cross], Some(42)).unwrap();
+        assert!(mixed.order_id.is_none());
+        assert_eq!(
+            mixed.order_ids,
+            Some(vec![
+                expected_iso_id.into(),
+                "FJHgZUodAdYamDeLBMmDH3sV5UdG3L2WHHCAJG3auyzC".into()
+            ])
+        );
     }
 
     #[test]
