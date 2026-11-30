@@ -1,6 +1,6 @@
 use bulk_keychain::{
-    finalize_wallet_message, prepare_wallet_message, sign_wallet_message, Keypair, PreparedMessage,
-    SignatureDomain, Signer, WalletSignatureMode,
+    finalize_wallet_message, prepare_message, prepare_wallet_message, sign_wallet_message, Keypair,
+    Order, Pubkey, SignatureDomain, Signer, TimeInForce, WalletSignatureMode,
 };
 
 #[test]
@@ -12,16 +12,25 @@ fn all_modes_match_real_sdk_bytes_and_signatures() {
         SignatureDomain::Devnet,
     );
     for fixture in fixtures["vectors"].as_array().unwrap() {
-        let raw = PreparedMessage {
-            version: 12,
-            message_bytes: hex::decode(fixture["raw_hex"].as_str().unwrap()).unwrap(),
-            actions: fixture["actions"].as_array().unwrap().clone(),
-            account: fixture["account"].as_str().unwrap().into(),
-            signer: fixture["signer"].as_str().unwrap().into(),
-            nonce: fixture["nonce"].as_str().unwrap().parse().unwrap(),
-            order_id: None,
-            order_ids: None,
+        let order = match fixture["name"].as_str().unwrap() {
+            "market" => Order::market("BTC-USD", true, 1.00000001).with_slippage(25.0),
+            "limit" => Order::limit("BTC-USD", true, 100.0, 1.0, TimeInForce::Gtc),
+            name => panic!("unknown wallet fixture {name}"),
         };
+        let account = Pubkey::from_base58(fixture["account"].as_str().unwrap()).unwrap();
+        let nonce = fixture["nonce"].as_str().unwrap().parse().unwrap();
+        let raw = prepare_message(
+            order.into(),
+            SignatureDomain::Devnet,
+            &account,
+            Some(&signer.pubkey()),
+            Some(nonce),
+        )
+        .unwrap();
+        assert_eq!(
+            hex::encode(&raw.message_bytes),
+            fixture["raw_hex"].as_str().unwrap()
+        );
         let mode: WalletSignatureMode = fixture["mode"]
             .as_str()
             .unwrap()

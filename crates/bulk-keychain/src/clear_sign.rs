@@ -11,8 +11,13 @@ pub(crate) fn canonical_message(prepared: &PreparedMessage) -> Result<String> {
         Some(3) => "devnet",
         _ => return Err(invalid("network domain")),
     };
+    let version_line = if prepared.version == 12 {
+        "Version: 12\n"
+    } else {
+        ""
+    };
     let mut message = format!(
-        "Bulk Exchange Transaction\nNetwork: {network}\nAccount: {}\nNonce: {}\nActions: {}\nSignable-Hash: {}\n",
+        "Bulk Exchange Transaction\nNetwork: {network}\n{version_line}Account: {}\nNonce: {}\nActions: {}\nSignable-Hash: {}\n",
         prepared.account, prepared.nonce, prepared.actions.len(), hex::encode(Sha256::digest(&prepared.message_bytes))
     );
     for (index, action) in prepared.actions.iter().enumerate() {
