@@ -38,6 +38,7 @@ import requests
 response = requests.post(
     "https://api.bulk.exchange/api/v1/order",
     json={
+        "version": signed["version"],
         "actions": signed["actions"],
         "nonce": signed["nonce"],
         "account": signed["account"],
@@ -46,6 +47,8 @@ response = requests.post(
     }
 )
 ```
+
+Keep `version` before `actions` when constructing the JSON body. The SDK reads it before decoding the actions.
 
 ## Order Types
 

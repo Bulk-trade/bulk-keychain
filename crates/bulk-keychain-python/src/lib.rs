@@ -1270,6 +1270,7 @@ fn parse_compact_order_item(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
 
 fn signed_to_py(py: Python<'_>, signed: &bulk_keychain::SignedTransaction) -> PyResult<PyObject> {
     let dict = PyDict::new(py);
+    dict.set_item("version", signed.version)?;
     dict.set_item(
         "actions",
         json_to_py(py, &serde_json::Value::Array(signed.actions.clone()))?,
@@ -1382,6 +1383,7 @@ fn compute_order_id_from_order(
 
 fn prepared_to_py(py: Python<'_>, prepared: &PreparedMessage) -> PyResult<PyObject> {
     let dict = PyDict::new(py);
+    dict.set_item("version", prepared.version)?;
     // Raw bytes as Python bytes
     dict.set_item(
         "message_bytes",

@@ -75,6 +75,7 @@ OraclePriceEntry = tuple[int, str, float]      # (timestamp, asset, price)
 PythOraclePriceEntry = tuple[int, int, int, int]  # (timestamp, feed_index, price, exponent)
 
 class SignedTransaction(TypedDict):
+    version: int
     actions: list[dict[str, Any]]
     nonce: int
     account: str
@@ -393,6 +394,7 @@ def compute_order_id_from_order(
 
 class PreparedMessage(TypedDict):
     """Message prepared for external wallet signing"""
+    version: NotRequired[int]  # Always returned by prepare functions. Older input dicts may omit it.
     message_bytes: bytes      # Raw bytes to pass to wallet.signMessage()
     message_base58: str       # Base58 encoded message
     message_base64: str       # Base64 encoded message

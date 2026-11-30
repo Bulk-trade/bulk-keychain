@@ -42,6 +42,7 @@ await fetch('https://api.bulk.exchange/api/v1/order', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({
+    version: signed.version,
     actions: JSON.parse(signed.actions),
     nonce: signed.nonce,
     account: signed.account,
@@ -50,6 +51,8 @@ await fetch('https://api.bulk.exchange/api/v1/order', {
   })
 });
 ```
+
+Keep `version` before `actions` when constructing the JSON body. The SDK reads it before decoding the actions.
 
 ## Python
 
@@ -78,6 +81,7 @@ import requests
 requests.post(
     'https://api.bulk.exchange/api/v1/order',
     json={
+        "version": signed["version"],
         "actions": signed["actions"],
         "nonce": signed["nonce"],
         "account": signed["account"],
