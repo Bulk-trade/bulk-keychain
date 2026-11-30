@@ -273,7 +273,7 @@ struct TxModifyOrder {
     #[serde(rename = "c")]
     symbol: String,
     #[serde(rename = "sz")]
-    amount: f64,
+    fixed_amount: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -821,11 +821,19 @@ fn order_item_to_tx_action(item: &OrderItem) -> Result<TxAction> {
                 }))
             }
         },
-        OrderItem::Modify(modify) => Ok(TxAction::ModifyOrder(TxModifyOrder {
-            order_id: modify.order_id,
-            symbol: modify.symbol.clone(),
-            amount: modify.amount,
-        })),
+        OrderItem::Modify(modify) => {
+            let fixed_amount = (modify.amount * SCALE).round();
+            if !(1.0..u64::MAX as f64).contains(&fixed_amount) {
+                return Err(Error::InvalidOrder(
+                    "modify size must be positive and fit the SDK fixed-point range".into(),
+                ));
+            }
+            Ok(TxAction::ModifyOrder(TxModifyOrder {
+                order_id: modify.order_id,
+                symbol: modify.symbol.clone(),
+                fixed_amount: fixed_amount as u64,
+            }))
+        }
         OrderItem::Cancel(cancel) => Ok(TxAction::Cancel(TxCancelOrder {
             symbol: cancel.symbol.clone(),
             oid: cancel.order_id,
@@ -1187,6 +1195,37 @@ pub(crate) fn compute_order_item_id_with_seqno(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modify_rejects_sizes_outside_the_sdk_fixed_point_range() {
+        let account = Pubkey::from_bytes([1; 32]);
+        let order_id = Hash::from_bytes([9; 32]);
+        for amount in [
+            0.0,
+            -1.0,
+            1e-10,
+            f64::NAN,
+            f64::INFINITY,
+            u64::MAX as f64 / SCALE,
+        ] {
+            let action = Action::Order {
+                orders: vec![Modify::new(order_id, "BTC-USD", amount).into()],
+            };
+            assert!(
+                matches!(
+                    serialize_for_sdk_signing(
+                        &action,
+                        SignatureDomain::Devnet,
+                        42,
+                        &account,
+                        &mut Vec::new()
+                    ),
+                    Err(Error::InvalidOrder(_))
+                ),
+                "amount {amount} must fail"
+            );
+        }
+    }
 
     #[test]
     fn transfers_use_v12_and_bind_the_iso_symbol() {

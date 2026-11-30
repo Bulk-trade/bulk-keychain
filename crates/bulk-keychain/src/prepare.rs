@@ -1009,21 +1009,32 @@ mod tests {
 
     #[test]
     fn test_prepare_modify_uses_compact_sdk_keys() {
-        let keypair = Keypair::generate();
+        let keypair = Keypair::from_secret_key(&[9; 32]).unwrap();
         let account = keypair.pubkey();
-        let modify = Modify::new(Hash::random(), "BTC-USD", 0.25);
+        let amount = 1.000000005;
+        let modify = Modify::new(Hash::from_bytes([9; 32]), "BTC-USD", amount);
         let prepared = prepare_message(
             OrderItem::Modify(modify),
             SignatureDomain::Devnet,
             &account,
             None,
-            Some(1234567890),
+            Some(42),
         )
         .unwrap();
 
+        // SDK V12 signable_bytes_into for this transaction.
+        assert_eq!(
+            hex::encode(&prepared.message_bytes),
+            concat!(
+                "0c000000010000000000000002000000",
+                "0909090909090909090909090909090909090909090909090909090909090909",
+                "07000000000000004254432d55534401e1f505000000002a00000000000000",
+                "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f61803"
+            )
+        );
         let mod_obj = prepared.actions[0].get("mod").unwrap();
         assert!(mod_obj.get("c").is_some());
-        assert!(mod_obj.get("sz").is_some());
+        assert_eq!(mod_obj["sz"], json!(amount));
         assert!(mod_obj.get("symbol").is_none());
         assert!(mod_obj.get("amount").is_none());
     }

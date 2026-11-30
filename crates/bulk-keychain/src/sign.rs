@@ -1032,16 +1032,19 @@ mod tests {
 
     #[test]
     fn test_sign_modify_uses_compact_sdk_keys() {
-        let keypair = Keypair::generate();
+        let keypair = Keypair::from_secret_key(&[9; 32]).unwrap();
         let mut signer = devnet_signer(keypair);
-        let modify = Modify::new(Hash::random(), "BTC-USD", 0.25);
-        let signed = signer
-            .sign(OrderItem::Modify(modify), Some(1234567890))
-            .unwrap();
+        let modify = Modify::new(Hash::from_bytes([9; 32]), "BTC-USD", 0.25);
+        let signed = signer.sign(OrderItem::Modify(modify), Some(42)).unwrap();
 
+        // SDK V12 Raw signature for this transaction.
+        assert_eq!(
+            signed.signature,
+            "3VqsL6bFWeHgJJnJoAtQHfCxKKph69YFn2EhkQhPYPF5AFVxbZUyfBYSm9nrFDM8PPwa9htobSJ6uL5wKr8Urrvd"
+        );
         let mod_obj = signed.actions[0].get("mod").unwrap();
         assert!(mod_obj.get("c").is_some());
-        assert!(mod_obj.get("sz").is_some());
+        assert_eq!(mod_obj["sz"], json!(0.25));
         assert!(mod_obj.get("symbol").is_none());
         assert!(mod_obj.get("amount").is_none());
     }
