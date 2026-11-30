@@ -534,6 +534,16 @@ impl Signer {
         self.sign_action_self(&action, nonce)
     }
 
+    /// Sign an update to the specified multisig policy fields.
+    pub fn sign_multisig_policy_patch(
+        &mut self,
+        patch: MultisigPolicyPatch,
+        nonce: Option<u64>,
+    ) -> Result<SignedTransaction> {
+        let nonce = nonce.unwrap_or_else(|| self.next_nonce());
+        self.sign_action_self(&Action::MultisigPolicyPatch(patch), nonce)
+    }
+
     /// Deprecated compatibility alias.
     #[deprecated(
         since = "0.2.0",
@@ -814,15 +824,9 @@ impl Signer {
                     "p": action.proposal_id,
                 }
             })]),
-            Action::UpdateMultisigPolicy(action) => Ok(vec![json!({
-                "msu": {
-                    "m": action.multisig.to_base58(),
-                    "signers": action.signers.iter().map(Pubkey::to_base58).collect::<Vec<_>>(),
-                    "threshold": action.threshold,
-                    "timeLockSecs": action.time_lock_secs,
-                    "proposalLifetimeSecs": action.proposal_lifetime_secs,
-                }
-            })]),
+            Action::UpdateMultisigPolicy(_) | Action::MultisigPolicyPatch(_) => {
+                crate::prepare::action_to_json(action)
+            }
             Action::ApproveCommissionFee(action) => Ok(vec![json!({
                 "abc": {
                     "to": action.to.to_base58(),

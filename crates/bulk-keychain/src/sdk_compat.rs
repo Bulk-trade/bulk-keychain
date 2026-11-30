@@ -636,6 +636,18 @@ struct TxUpdateMultisigPolicy {
     proposal_lifetime_secs: Option<u32>,
 }
 
+impl From<MultisigPolicyPatch> for TxUpdateMultisigPolicy {
+    fn from(patch: MultisigPolicyPatch) -> Self {
+        Self {
+            multisig: patch.multisig,
+            signers: patch.signers.map(TxMultisigSigners),
+            threshold: patch.threshold,
+            time_lock_secs: patch.time_lock_secs,
+            proposal_lifetime_secs: patch.proposal_lifetime_secs,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 struct TxApproveCommissionFee {
     #[serde(with = "serde_pubkey", rename = "to")]
@@ -1005,14 +1017,11 @@ fn action_to_tx_actions(action: &Action) -> Result<Vec<TxAction>> {
             })])
         }
         Action::UpdateMultisigPolicy(action) => Ok(vec![TxAction::UpdateMultisigPolicy(
-            TxUpdateMultisigPolicy {
-                multisig: action.multisig,
-                signers: Some(TxMultisigSigners(action.signers.clone())),
-                threshold: Some(action.threshold),
-                time_lock_secs: Some(action.time_lock_secs),
-                proposal_lifetime_secs: Some(action.proposal_lifetime_secs),
-            },
+            MultisigPolicyPatch::from(action).into(),
         )]),
+        Action::MultisigPolicyPatch(action) => {
+            Ok(vec![TxAction::UpdateMultisigPolicy(action.clone().into())])
+        }
         Action::ApproveCommissionFee(action) => {
             if action.max_fee == 0 || action.max_fee > MAX_COMMISSION_FEE_BPS {
                 return Err(Error::InvalidOrder(

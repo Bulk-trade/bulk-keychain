@@ -655,7 +655,7 @@ pub fn finalize_all(
         .collect()
 }
 
-fn action_to_json(action: &Action) -> Result<Vec<serde_json::Value>> {
+pub(crate) fn action_to_json(action: &Action) -> Result<Vec<serde_json::Value>> {
     match action {
         Action::Order { orders } => orders.iter().map(order_item_to_json).collect(),
         Action::Faucet(faucet) => {
@@ -788,14 +788,9 @@ fn action_to_json(action: &Action) -> Result<Vec<serde_json::Value>> {
             }
         })]),
         Action::UpdateMultisigPolicy(action) => Ok(vec![json!({
-            "msu": {
-                "m": action.multisig.to_base58(),
-                "signers": action.signers.iter().map(Pubkey::to_base58).collect::<Vec<_>>(),
-                "threshold": action.threshold,
-                "timeLockSecs": action.time_lock_secs,
-                "proposalLifetimeSecs": action.proposal_lifetime_secs,
-            }
+            "msu": MultisigPolicyPatch::from(action)
         })]),
+        Action::MultisigPolicyPatch(action) => Ok(vec![json!({ "msu": action })]),
         Action::ApproveCommissionFee(action) => Ok(vec![json!({
             "abc": {
                 "to": action.to.to_base58(),

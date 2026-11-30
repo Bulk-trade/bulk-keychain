@@ -4,21 +4,20 @@
 //! enabling high-performance transaction signing in browser environments.
 
 use bulk_keychain::{
-    finalize_transaction, prepare_actions, prepare_agent_wallet, prepare_all,
+    finalize_transaction, prepare_action, prepare_actions, prepare_agent_wallet, prepare_all,
     prepare_approve_commission_fee, prepare_create_multisig, prepare_create_sub_account,
     prepare_faucet, prepare_group, prepare_message, prepare_multisig_approve,
     prepare_multisig_cancel, prepare_multisig_execute, prepare_multisig_propose,
     prepare_multisig_reject, prepare_remove_sub_account, prepare_rename_sub_account,
     prepare_revoke_commission_fee, prepare_transfer, prepare_update_liquidator_config,
-    prepare_update_multisig_policy, prepare_user_settings, prepare_withdraw,
-    prepare_withdraw_lock_recover, Action, AgentWallet, Cancel, CancelAll, Commission,
-    CreateMultisig, CreateSubAccount, Faucet, Hash, Keypair, LiquidatorConfig,
-    LiquidatorExecutionMode, LiquidatorInstrumentConfig, Modify, MultisigApprove, MultisigCancel,
-    MultisigExecute, MultisigPropose, MultisigReject, NonceManager, NonceStrategy, OnFill,
-    OraclePrice, Order, OrderItem, OrderType, PreparedMessage, Pubkey, PythOraclePrice, RangeOco,
-    RenameSubAccount, SignatureDomain, Signer, Stop, TakeProfit, TimeInForce, TrailingStop,
-    Transfer, TransferKind, TriggerBasket, UpdateMultisigPolicy, UserSettings, WhitelistFaucet,
-    Withdraw, WithdrawLockRecover,
+    prepare_user_settings, prepare_withdraw, prepare_withdraw_lock_recover, Action, AgentWallet,
+    Cancel, CancelAll, Commission, CreateMultisig, CreateSubAccount, Faucet, Hash, Keypair,
+    LiquidatorConfig, LiquidatorExecutionMode, LiquidatorInstrumentConfig, Modify, MultisigApprove,
+    MultisigCancel, MultisigExecute, MultisigPolicyPatch, MultisigPropose, MultisigReject,
+    NonceManager, NonceStrategy, OnFill, OraclePrice, Order, OrderItem, OrderType, PreparedMessage,
+    Pubkey, PythOraclePrice, RangeOco, RenameSubAccount, SignatureDomain, Signer, Stop, TakeProfit,
+    TimeInForce, TrailingStop, Transfer, TransferKind, TriggerBasket, UserSettings,
+    WhitelistFaucet, Withdraw, WithdrawLockRecover,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -621,20 +620,31 @@ impl WasmSigner {
     }
 
     /// Sign a multisig proposal
+    ///
+    /// The optional fourth argument overrides the proposal lifetime in seconds.
     #[wasm_bindgen(js_name = signMultisigPropose)]
     pub fn sign_multisig_propose(
         &mut self,
         multisig: &str,
         actions: JsValue,
         nonce: Option<String>,
+        proposal_lifetime_secs: Option<f64>,
     ) -> Result<JsValue, JsError> {
         let multisig = Pubkey::from_base58(multisig).map_err(|e| JsError::new(&e.to_string()))?;
         let actions = parse_action_values(actions)?;
         let nonce_val = parse_optional_nonce(nonce)?;
 
+        let proposal_lifetime_secs = optional_u32(proposal_lifetime_secs, "proposalLifetimeSecs")?;
         let signed = self
             .inner
-            .sign_multisig_propose(MultisigPropose::new(multisig, actions), nonce_val)
+            .sign_multisig_propose(
+                MultisigPropose {
+                    multisig,
+                    actions,
+                    proposal_lifetime_secs,
+                },
+                nonce_val,
+            )
             .map_err(|e| JsError::new(&e.to_string()))?;
 
         to_js_value(&signed).map_err(|e| JsError::new(&e.to_string()))
@@ -729,8 +739,8 @@ impl WasmSigner {
         multisig: &str,
         signers: JsValue,
         threshold: u32,
-        time_lock_secs: Option<u32>,
-        proposal_lifetime_secs: Option<u32>,
+        time_lock_secs: Option<f64>,
+        proposal_lifetime_secs: Option<f64>,
         nonce: Option<String>,
     ) -> Result<JsValue, JsError> {
         let multisig = Pubkey::from_base58(multisig).map_err(|e| JsError::new(&e.to_string()))?;
@@ -744,13 +754,16 @@ impl WasmSigner {
 
         let signed = self
             .inner
-            .sign_update_multisig_policy(
-                UpdateMultisigPolicy {
+            .sign_multisig_policy_patch(
+                MultisigPolicyPatch {
                     multisig,
-                    signers,
-                    threshold,
-                    time_lock_secs: time_lock_secs.unwrap_or(0),
-                    proposal_lifetime_secs: proposal_lifetime_secs.unwrap_or(7 * 24 * 3600),
+                    signers: Some(signers),
+                    threshold: Some(threshold),
+                    time_lock_secs: optional_u32(time_lock_secs, "timeLockSecs")?,
+                    proposal_lifetime_secs: optional_u32(
+                        proposal_lifetime_secs,
+                        "proposalLifetimeSecs",
+                    )?,
                 },
                 nonce_val,
             )
@@ -1351,6 +1364,17 @@ fn json_u32(
     }
 }
 
+fn optional_u32(value: Option<f64>, key: &str) -> Result<Option<u32>, JsError> {
+    value
+        .map(|value| {
+            if !(0.0..=f64::from(u32::MAX)).contains(&value) || value.fract() != 0.0 {
+                return Err(js_err(format!("{key} must be an unsigned 32-bit integer")));
+            }
+            Ok(value as u32)
+        })
+        .transpose()
+}
+
 fn json_u64(
     obj: &serde_json::Map<String, JsonValue>,
     key: &str,
@@ -1788,9 +1812,19 @@ fn parse_action_value(value: JsonValue) -> Result<Action, JsError> {
                 .cloned()
                 .map(parse_action_value)
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(Action::MultisigPropose(MultisigPropose::new(
-                multisig, actions,
-            )))
+            let proposal_lifetime_secs = p
+                .get("l")
+                .or_else(|| p.get("proposalLifetimeSecs"))
+                .cloned()
+                .map(serde_json::from_value::<Option<u32>>)
+                .transpose()
+                .map_err(|error| js_err(format!("invalid proposal lifetime: {error}")))?
+                .flatten();
+            Ok(Action::MultisigPropose(MultisigPropose {
+                multisig,
+                actions,
+                proposal_lifetime_secs,
+            }))
         }
         "msa" | "multisigApprove" => {
             let p = json_obj(payload, tag)?;
@@ -1821,25 +1855,10 @@ fn parse_action_value(value: JsonValue) -> Result<Action, JsError> {
             )))
         }
         "msu" | "updateMultisigPolicy" => {
-            let p = json_obj(payload, tag)?;
-            let signers = p
-                .get("signers")
-                .and_then(JsonValue::as_array)
-                .ok_or_else(|| js_err("signers is required"))?
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .ok_or_else(|| js_err("signer must be a string"))
-                        .and_then(|s| Pubkey::from_base58(s).map_err(|e| js_err(e.to_string())))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Action::UpdateMultisigPolicy(UpdateMultisigPolicy {
-                multisig: json_pubkey(p, "m").or_else(|_| json_pubkey(p, "multisig"))?,
-                signers,
-                threshold: json_u32(p, "threshold", None)?,
-                time_lock_secs: json_u32(p, "timeLockSecs", Some(0))?,
-                proposal_lifetime_secs: json_u32(p, "proposalLifetimeSecs", Some(7 * 24 * 3600))?,
-            }))
+            let policy = JsonValue::Object(json_obj(payload, tag)?.clone());
+            serde_json::from_value(policy)
+                .map(Action::MultisigPolicyPatch)
+                .map_err(|error| js_err(format!("invalid multisig policy update: {error}")))
         }
         _ => Err(js_err(format!("unsupported action type: {tag}"))),
     }
@@ -2704,14 +2723,25 @@ pub fn wasm_prepare_create_multisig(
 }
 
 /// Prepare a multisig proposal for external signing
+///
+/// Set `options.proposalLifetimeSecs` to override the policy's default lifetime.
 #[wasm_bindgen(js_name = prepareMultisigPropose)]
 pub fn wasm_prepare_multisig_propose(
     multisig: &str,
     actions: JsValue,
     options: JsValue,
 ) -> Result<WasmPreparedMessage, JsError> {
-    let opts: PrepareOptions =
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ProposalOptions {
+        #[serde(flatten)]
+        prepare: PrepareOptions,
+        proposal_lifetime_secs: Option<u32>,
+    }
+
+    let proposal_options: ProposalOptions =
         serde_wasm_bindgen::from_value(options).map_err(|e| JsError::new(&e.to_string()))?;
+    let opts = proposal_options.prepare;
 
     let multisig = Pubkey::from_base58(multisig).map_err(|e| JsError::new(&e.to_string()))?;
     let actions = parse_action_values(actions)?;
@@ -2724,7 +2754,11 @@ pub fn wasm_prepare_multisig_propose(
     let nonce = parse_optional_nonce(opts.nonce)?;
 
     let prepared = prepare_multisig_propose(
-        MultisigPropose::new(multisig, actions),
+        MultisigPropose {
+            multisig,
+            actions,
+            proposal_lifetime_secs: proposal_options.proposal_lifetime_secs,
+        },
         opts.signature_domain,
         &account,
         signer.as_ref(),
@@ -2860,6 +2894,8 @@ pub fn wasm_prepare_multisig_execute(
 }
 
 /// Prepare a multisig policy update for external signing
+///
+/// Omitted timing options preserve the current policy settings.
 #[wasm_bindgen(js_name = prepareUpdateMultisigPolicy)]
 pub fn wasm_prepare_update_multisig_policy(
     multisig: &str,
@@ -2900,16 +2936,16 @@ pub fn wasm_prepare_update_multisig_policy(
         .map_err(|e| JsError::new(&e.to_string()))?;
     let nonce = parse_optional_nonce(opts.nonce)?;
 
-    let update = UpdateMultisigPolicy {
+    let update = Action::MultisigPolicyPatch(MultisigPolicyPatch {
         multisig,
-        signers,
-        threshold,
-        time_lock_secs: opts.time_lock_secs.unwrap_or(0),
-        proposal_lifetime_secs: opts.proposal_lifetime_secs.unwrap_or(7 * 24 * 3600),
-    };
+        signers: Some(signers),
+        threshold: Some(threshold),
+        time_lock_secs: opts.time_lock_secs,
+        proposal_lifetime_secs: opts.proposal_lifetime_secs,
+    });
 
-    let prepared = prepare_update_multisig_policy(
-        update,
+    let prepared = prepare_action(
+        &update,
         opts.signature_domain,
         &account,
         signer.as_ref(),

@@ -1303,6 +1303,34 @@ impl UpdateMultisigPolicy {
     }
 }
 
+/// A policy update that preserves fields omitted from the transaction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultisigPolicyPatch {
+    #[serde(rename = "m", alias = "multisig")]
+    pub multisig: Pubkey,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signers: Option<Vec<Pubkey>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_lock_secs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposal_lifetime_secs: Option<u32>,
+}
+
+impl From<&UpdateMultisigPolicy> for MultisigPolicyPatch {
+    fn from(update: &UpdateMultisigPolicy) -> Self {
+        Self {
+            multisig: update.multisig,
+            signers: Some(update.signers.clone()),
+            threshold: Some(update.threshold),
+            time_lock_secs: Some(update.time_lock_secs),
+            proposal_lifetime_secs: Some(update.proposal_lifetime_secs),
+        }
+    }
+}
+
 // ============================================================================
 // Action (main enum)
 // ============================================================================
@@ -1350,6 +1378,8 @@ pub enum Action {
     MultisigExecute(MultisigExecute),
     /// Update a multisig policy
     UpdateMultisigPolicy(UpdateMultisigPolicy),
+    /// Update only the specified fields of a multisig policy
+    MultisigPolicyPatch(MultisigPolicyPatch),
     /// Approve a builder-code recipient
     ApproveCommissionFee(ApproveCommissionFee),
     /// Revoke a builder-code recipient
@@ -1380,7 +1410,7 @@ impl Action {
             Self::MultisigReject(_) => 33,
             Self::MultisigCancel(_) => 34,
             Self::MultisigExecute(_) => 35,
-            Self::UpdateMultisigPolicy(_) => 36,
+            Self::UpdateMultisigPolicy(_) | Self::MultisigPolicyPatch(_) => 36,
             Self::RenameSubAccount(_) => 37,
             Self::Withdraw(_) => 45,
             Self::WithdrawLockRecover(_) => 54,
@@ -1409,7 +1439,7 @@ impl Action {
             Self::MultisigReject(_) => "msr",
             Self::MultisigCancel(_) => "msc",
             Self::MultisigExecute(_) => "mse",
-            Self::UpdateMultisigPolicy(_) => "msu",
+            Self::UpdateMultisigPolicy(_) | Self::MultisigPolicyPatch(_) => "msu",
             Self::RenameSubAccount(_) => "renameSubAccount",
             Self::Withdraw(_) => "withdraw",
             Self::WithdrawLockRecover(_) => "withdrawLockRecover",

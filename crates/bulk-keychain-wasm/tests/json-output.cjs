@@ -127,6 +127,45 @@ test('compact conditional limits distinguish omitted values from invalid decimal
   }
 });
 
+test('multisig proposal lifetime survives signing and preparation', () => {
+  const multisig = key.pubkey;
+  const options = {signatureDomain:'devnet',account:key.pubkey,nonce};
+  const actions = [{cxa:{c:['BTC-USD']}}];
+  const lifetime = 3600;
+  const compact = w.prepareActionGroup([{msp:{m:multisig,a:actions,l:lifetime}}], options);
+  const named = w.prepareMultisigPropose(multisig, actions, {...options,proposalLifetimeSecs:lifetime});
+  const signed = signer.signMultisigPropose(multisig, actions, nonce, lifetime);
+  assert.equal(signed.actions[0].msp.l, lifetime);
+  assert.deepEqual(compact.messageBytes, named.messageBytes);
+  assert.deepEqual(signer.signPrepared(named), signed);
+  assert.equal(signer.signMultisigPropose(multisig, actions, nonce).actions[0].msp.l, undefined);
+  assert.throws(() => signer.signMultisigPropose(multisig, actions, nonce, 3600.5), /integer/);
+  assert.throws(() => w.prepareActionGroup([{msp:{m:multisig,a:actions,l:3600.5}}], options), /proposal lifetime/);
+});
+
+test('multisig policy updates preserve omitted fields and explicit zero', () => {
+  const multisig = key.pubkey;
+  const options = {signatureDomain:'devnet',account:key.pubkey,nonce};
+  const update = {m:multisig,signers:[key.pubkey],threshold:1};
+  const partial = w.prepareActionGroup([{msu:update}], options);
+  const named = w.prepareUpdateMultisigPolicy(multisig, update.signers, update.threshold, options);
+  assert.deepEqual(partial.actions, [{msu:update}]);
+  assert.deepEqual(partial.messageBytes, named.messageBytes);
+  assert.deepEqual(signer.signUpdateMultisigPolicy(multisig, update.signers, update.threshold, undefined, undefined, nonce),
+    signer.signPrepared(partial));
+
+  const timing = {timeLockSecs:0,proposalLifetimeSecs:3600};
+  const fullOptions = {...options,...timing};
+  const full = w.prepareUpdateMultisigPolicy(multisig, update.signers, update.threshold, fullOptions);
+  assert.deepEqual(full.actions, [{msu:{...update,...timing}}]);
+  assert.notDeepEqual(full.messageBytes, partial.messageBytes);
+
+  const timingOnly = {msu:{m:multisig,timeLockSecs:0}};
+  const proposal = w.prepareMultisigPropose(multisig, [timingOnly], options);
+  assert.deepEqual(proposal.actions[0].msp.a, [timingOnly]);
+  assert.throws(() => w.prepareActionGroup([{msu:{...update,timeLockSecs:-1}}], options), /invalid multisig policy update/);
+});
+
 test('typed Solana instruction byte arrays and account objects stay unchanged', () => {
   const instruction = w.buildDepositInstruction(key.pubkey, '9007199254740993');
   assert.ok(Array.isArray(instruction.data));
