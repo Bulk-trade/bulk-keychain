@@ -89,4 +89,4 @@ __all__ = [
     "finalize_transaction",
 ]
 
-__version__ = "0.1.33"
+__version__ = "0.1.34"
