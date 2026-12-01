@@ -3,12 +3,12 @@
 use crate::types::*;
 use crate::{Error, Result};
 use serde::ser::{SerializeStruct, SerializeTuple};
-use serde::Serialize;
-use serde::Serializer;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const SCALE: f64 = 1e8;
+pub(crate) const SIGNING_VERSION: u32 = 12;
 
 mod serde_hash {
     use super::*;
@@ -22,6 +22,12 @@ mod serde_hash {
         } else {
             val.as_bytes().serialize(serializer)
         }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Hash, D::Error> {
+        Hash::deserialize(deserializer)
     }
 }
 
@@ -37,6 +43,12 @@ mod serde_pubkey {
         } else {
             val.as_bytes().serialize(serializer)
         }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Pubkey, D::Error> {
+        Pubkey::deserialize(deserializer)
     }
 }
 
@@ -67,6 +79,12 @@ mod serde_pubkey_vec {
                 .serialize(serializer)
         }
     }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Vec<Pubkey>, D::Error> {
+        Vec::deserialize(deserializer)
+    }
 }
 
 mod serde_safe_f64 {
@@ -76,16 +94,71 @@ mod serde_safe_f64 {
         val: &f64,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
+        let units = safe_f64_units(*val)?;
         if serializer.is_human_readable() {
             serializer.serialize_str(&val.to_string())
         } else {
-            let fixed = (val * SCALE).round() as u64;
-            serializer.serialize_u64(fixed)
+            serializer.serialize_u64(units)
         }
     }
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum JsonDecimal {
+    Number(f64),
+    String(String),
+}
+
+impl JsonDecimal {
+    fn into_f64<E: serde::de::Error>(self) -> std::result::Result<f64, E> {
+        match self {
+            Self::Number(value) => Ok(value),
+            Self::String(value) => value.parse().map_err(E::custom),
+        }
+    }
+}
+
+fn deserialize_number<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<f64, D::Error> {
+    JsonDecimal::deserialize(deserializer)?.into_f64()
+}
+
+fn deserialize_optional_number<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<f64>, D::Error> {
+    Option::<JsonDecimal>::deserialize(deserializer)?
+        .map(JsonDecimal::into_f64)
+        .transpose()
+}
+
+fn deserialize_fixed_amount<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<u64, D::Error> {
+    let amount = deserialize_number(deserializer)?;
+    safe_f64_units::<serde_json::Error>(amount).map_err(serde::de::Error::custom)
+}
+
+// The SDK accepts an omitted builder code or an object on limit and market orders.
+fn deserialize_builder_code<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<TxCommission>, D::Error> {
+    TxCommission::deserialize(deserializer).map(Some)
+}
+
 struct SafeF64(f64);
+
+fn safe_f64_units<E: serde::ser::Error>(value: f64) -> std::result::Result<u64, E> {
+    let units = (value * SCALE).round();
+    if units >= 1.0 && units < u64::MAX as f64 {
+        Ok(units as u64)
+    } else {
+        Err(E::custom(format!(
+            "order decimal must be finite, positive, and within fixed-point range: {value}"
+        )))
+    }
+}
 
 impl Serialize for SafeF64 {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
@@ -103,37 +176,19 @@ mod serde_opt_f64 {
         match val {
             None => serializer.serialize_none(),
             Some(v) => {
+                let units = safe_f64_units(*v)?;
                 if serializer.is_human_readable() {
                     serializer.serialize_str(&v.to_string())
                 } else {
-                    let fixed = (v * SCALE).round() as u64;
-                    serializer.serialize_some(&fixed)
+                    serializer.serialize_some(&units)
                 }
             }
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "UPPERCASE")]
-enum TxTimeInForce {
-    Gtc,
-    Ioc,
-    Alo,
-}
-
-impl From<TimeInForce> for TxTimeInForce {
-    #[inline]
-    fn from(value: TimeInForce) -> Self {
-        match value {
-            TimeInForce::Gtc => Self::Gtc,
-            TimeInForce::Ioc => Self::Ioc,
-            TimeInForce::Alo => Self::Alo,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxCommission {
     #[serde(with = "serde_pubkey")]
     to: Pubkey,
@@ -156,14 +211,26 @@ impl TryFrom<Commission> for TxCommission {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxMarketOrder {
+    #[serde(rename = "c")]
     symbol: String,
+    #[serde(rename = "b")]
     is_buy: bool,
+    #[serde(rename = "sz", deserialize_with = "deserialize_number")]
     size: f64,
+    #[serde(rename = "r")]
     reduce_only: bool,
+    #[serde(rename = "i", default)]
     iso: bool,
+    #[serde(
+        rename = "builderCode",
+        default,
+        deserialize_with = "deserialize_builder_code"
+    )]
     commission: Option<TxCommission>,
+    #[serde(default, deserialize_with = "deserialize_optional_number")]
     slippage: Option<f64>,
 }
 
@@ -200,15 +267,27 @@ impl Serialize for TxMarketOrder {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxLimitOrder {
+    #[serde(rename = "c")]
     symbol: String,
+    #[serde(rename = "b")]
     is_buy: bool,
+    #[serde(rename = "px", deserialize_with = "deserialize_number")]
     price: f64,
+    #[serde(rename = "sz", deserialize_with = "deserialize_number")]
     size: f64,
-    tif: TxTimeInForce,
+    tif: TimeInForce,
+    #[serde(rename = "r")]
     reduce_only: bool,
+    #[serde(rename = "i", default)]
     iso: bool,
+    #[serde(
+        rename = "builderCode",
+        default,
+        deserialize_with = "deserialize_builder_code"
+    )]
     commission: Option<TxCommission>,
 }
 
@@ -259,24 +338,26 @@ struct TxOrderHashLimitOrder {
     #[serde(rename = "sz", with = "serde_safe_f64")]
     size: f64,
     #[serde(rename = "tif")]
-    tif: TxTimeInForce,
+    tif: TimeInForce,
     #[serde(rename = "r")]
     reduce_only: bool,
     #[serde(rename = "i")]
     iso: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxModifyOrder {
     #[serde(with = "serde_hash", rename = "oid")]
     order_id: Hash,
     #[serde(rename = "c")]
     symbol: String,
-    #[serde(rename = "sz")]
-    amount: f64,
+    #[serde(rename = "sz", deserialize_with = "deserialize_fixed_amount")]
+    fixed_amount: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxCancelOrder {
     #[serde(rename = "c")]
     symbol: String,
@@ -284,13 +365,15 @@ struct TxCancelOrder {
     oid: Hash,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxCancelAll {
     #[serde(rename = "c")]
     symbols: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxPrice {
     #[serde(rename = "t")]
     timestamp: u64,
@@ -300,7 +383,8 @@ struct TxPrice {
     price: f64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxPythPrice {
     #[serde(rename = "t")]
     timestamp: u64,
@@ -312,20 +396,34 @@ struct TxPythPrice {
     exponent: i16,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxPythOracle {
     oracles: Vec<TxPythPrice>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxStop {
+    #[serde(rename = "c")]
     symbol: String,
+    #[serde(rename = "d")]
     is_buy: bool,
+    #[serde(rename = "sz", deserialize_with = "deserialize_number")]
     size: f64,
+    #[serde(rename = "tr", deserialize_with = "deserialize_number")]
     trigger_price: f64,
+    #[serde(
+        rename = "lim",
+        default,
+        deserialize_with = "deserialize_optional_number"
+    )]
     limit_price: Option<f64>,
+    #[serde(rename = "i", default)]
     iso: bool,
+    #[serde(rename = "builderCode")]
     commission: Option<TxCommission>,
+    #[serde(default, deserialize_with = "deserialize_optional_number")]
     slippage: Option<f64>,
 }
 
@@ -359,46 +457,46 @@ impl Serialize for TxStop {
     }
 }
 
-#[derive(Clone, Debug)]
-struct TxTakeProfit {
-    symbol: String,
-    is_buy: bool,
-    size: f64,
-    trigger_price: f64,
-    limit_price: Option<f64>,
-    iso: bool,
-    commission: Option<TxCommission>,
-    slippage: Option<f64>,
-}
-
-impl Serialize for TxTakeProfit {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        TxStop {
-            symbol: self.symbol.clone(),
-            is_buy: self.is_buy,
-            size: self.size,
-            trigger_price: self.trigger_price,
-            limit_price: self.limit_price,
-            iso: self.iso,
-            commission: self.commission.clone(),
-            slippage: self.slippage,
-        }
-        .serialize(serializer)
-    }
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxRangeOco {
+    #[serde(rename = "c")]
     symbol: String,
+    #[serde(rename = "d")]
     is_buy: bool,
+    #[serde(rename = "sz", deserialize_with = "deserialize_number")]
     size: f64,
+    #[serde(rename = "pmin", deserialize_with = "deserialize_number")]
     collar_min: f64,
+    #[serde(rename = "pmax", deserialize_with = "deserialize_number")]
     collar_max: f64,
+    #[serde(
+        rename = "lmin",
+        default,
+        deserialize_with = "deserialize_optional_number"
+    )]
     limit_min: Option<f64>,
+    #[serde(
+        rename = "lmax",
+        default,
+        deserialize_with = "deserialize_optional_number"
+    )]
     limit_max: Option<f64>,
+    #[serde(rename = "i", default)]
     iso: bool,
+    #[serde(rename = "builderCode")]
     commission: Option<TxCommission>,
+    #[serde(
+        rename = "slSlippage",
+        default,
+        deserialize_with = "deserialize_optional_number"
+    )]
     sl_slippage: Option<f64>,
+    #[serde(
+        rename = "tpSlippage",
+        default,
+        deserialize_with = "deserialize_optional_number"
+    )]
     tp_slippage: Option<f64>,
 }
 
@@ -437,35 +535,55 @@ impl Serialize for TxRangeOco {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxTriggerBasket {
     #[serde(rename = "c")]
     symbol: String,
     #[serde(rename = "d")]
     is_buy: bool,
-    #[serde(rename = "tr", with = "serde_safe_f64")]
+    #[serde(
+        rename = "tr",
+        serialize_with = "serde_safe_f64::serialize",
+        deserialize_with = "deserialize_number"
+    )]
     trigger_price: f64,
     #[serde(rename = "actions")]
     actions: Vec<TxAction>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxOnFill {
     trigger: Box<TxAction>,
     #[serde(rename = "actions")]
     actions: Vec<TxAction>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxTrailingStop {
+    #[serde(rename = "c")]
     symbol: String,
+    #[serde(rename = "b")]
     is_buy: bool,
+    #[serde(rename = "sz", deserialize_with = "deserialize_number")]
     size: f64,
+    #[serde(rename = "trb")]
     trail_bps: u32,
+    #[serde(rename = "stb")]
     step_bps: u32,
+    #[serde(
+        rename = "lim",
+        default,
+        deserialize_with = "deserialize_optional_number"
+    )]
     limit_price: Option<f64>,
+    #[serde(rename = "i", default)]
     iso: bool,
+    #[serde(rename = "builderCode")]
     commission: Option<TxCommission>,
+    #[serde(default, deserialize_with = "deserialize_optional_number")]
     slippage: Option<f64>,
 }
 
@@ -501,14 +619,16 @@ impl Serialize for TxTrailingStop {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxFaucet {
     #[serde(with = "serde_pubkey", rename = "u")]
     user: Pubkey,
     amount: Option<f64>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxAgentWalletCreation {
     #[serde(with = "serde_pubkey", rename = "a")]
     agent: Pubkey,
@@ -516,13 +636,15 @@ struct TxAgentWalletCreation {
     delete: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxUpdateUserSettings {
     #[serde(rename = "m")]
     max_leverage: BTreeMap<String, f64>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[serde(rename_all = "camelCase")]
 struct TxWhitelistFaucet {
     #[serde(with = "serde_pubkey")]
@@ -530,7 +652,8 @@ struct TxWhitelistFaucet {
     whitelist: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[serde(rename_all = "camelCase")]
 struct TxCreateSubAccount {
     name: String,
@@ -538,23 +661,25 @@ struct TxCreateSubAccount {
     margin_amount: Option<f64>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[serde(rename_all = "camelCase")]
 struct TxRemoveSubAccount {
     #[serde(with = "serde_pubkey")]
     to_remove: Pubkey,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[serde(rename_all = "camelCase")]
 struct TxRenameSubAccount {
-    #[serde(with = "serde_pubkey", rename = "a")]
+    #[serde(with = "serde_pubkey", rename = "a", alias = "account")]
     account: Pubkey,
-    #[serde(rename = "n")]
+    #[serde(rename = "n", alias = "name")]
     name: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum TxTransferKind {
     #[serde(rename = "internal")]
@@ -573,11 +698,14 @@ impl From<TransferKind> for TxTransferKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxTransfer {
+    #[serde(rename = "k")]
     kind: TxTransferKind,
     from: Pubkey,
     to: Pubkey,
+    #[serde(rename = "marginAmount")]
     margin_amount: f64,
     symbol: Option<String>,
 }
@@ -594,7 +722,8 @@ impl Serialize for TxTransfer {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[serde(rename_all = "camelCase")]
 struct TxCreateMultisig {
     #[serde(with = "serde_pubkey_vec")]
@@ -604,7 +733,8 @@ struct TxCreateMultisig {
     proposal_lifetime_secs: u32,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxMultisigPropose {
     #[serde(with = "serde_pubkey", rename = "m")]
     multisig: Pubkey,
@@ -614,7 +744,8 @@ struct TxMultisigPropose {
     proposal_lifetime_secs: Option<u32>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxMultisigProposalRef {
     #[serde(with = "serde_pubkey", rename = "m")]
     multisig: Pubkey,
@@ -622,19 +753,35 @@ struct TxMultisigProposalRef {
     proposal_id: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TxMultisigSigners(#[serde(with = "serde_pubkey_vec")] Vec<Pubkey>);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[serde(rename_all = "camelCase")]
 struct TxUpdateMultisigPolicy {
     #[serde(with = "serde_pubkey", rename = "m")]
     multisig: Pubkey,
-    #[serde(with = "serde_pubkey_vec")]
-    signers: Vec<Pubkey>,
-    threshold: u32,
-    time_lock_secs: u32,
-    proposal_lifetime_secs: u32,
+    signers: Option<TxMultisigSigners>,
+    threshold: Option<u32>,
+    time_lock_secs: Option<u32>,
+    proposal_lifetime_secs: Option<u32>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+impl From<MultisigPolicyPatch> for TxUpdateMultisigPolicy {
+    fn from(patch: MultisigPolicyPatch) -> Self {
+        Self {
+            multisig: patch.multisig,
+            signers: patch.signers.map(TxMultisigSigners),
+            threshold: patch.threshold,
+            time_lock_secs: patch.time_lock_secs,
+            proposal_lifetime_secs: patch.proposal_lifetime_secs,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxApproveCommissionFee {
     #[serde(with = "serde_pubkey", rename = "to")]
     to: Pubkey,
@@ -642,74 +789,78 @@ struct TxApproveCommissionFee {
     max_fee: u8,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TxRevokeCommissionFee {
     #[serde(with = "serde_pubkey", rename = "to")]
     to: Pubkey,
 }
 
-#[derive(Clone, Debug, Serialize)]
-struct TxLiquidatorInstrumentConfig {
-    symbol: String,
-    max_exposure: f64,
-    reserve: f64,
-    rfactor: f64,
-    volume_percent: f64,
-    volume_min: f64,
-    volume_rampup: u64,
-    max_sweep_bps: f64,
-    max_adl_notional: f64,
-    max_adl_percent: f64,
-}
-
-#[derive(Clone, Debug, Serialize)]
-struct TxLiquidatorConfig {
-    cross_exposure: f64,
-    scoring_skew: f64,
-    toxicity: f64,
-    urgency_size_fraction: f64,
-    sweep_sds: f64,
-    instruments: Vec<TxLiquidatorInstrumentConfig>,
-}
-
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 enum TxAction {
+    #[serde(rename(deserialize = "m"))]
     MarketOrder(TxMarketOrder),
+    #[serde(rename(deserialize = "l"))]
     LimitOrder(TxLimitOrder),
+    #[serde(rename(deserialize = "mod"))]
     ModifyOrder(TxModifyOrder),
+    #[serde(rename(deserialize = "cx"))]
     Cancel(TxCancelOrder),
+    #[serde(rename(deserialize = "cxa"))]
     CancelAll(TxCancelAll),
+    #[serde(rename(deserialize = "st"))]
     Stop(TxStop),
-    TakeProfit(TxTakeProfit),
+    #[serde(rename(deserialize = "tp"))]
+    TakeProfit(TxStop),
+    #[serde(rename(deserialize = "rng"))]
     RangeOco(TxRangeOco),
+    #[serde(rename(deserialize = "trig"))]
     TriggerBasket(TxTriggerBasket),
+    #[serde(rename(deserialize = "trl"))]
     TrailingStop(TxTrailingStop),
+    #[serde(rename(deserialize = "of"))]
     OnFill(TxOnFill),
+    #[serde(rename(deserialize = "px"))]
     Price(TxPrice),
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     ReservedCorrs,
+    #[serde(rename(deserialize = "o"))]
     PythOracle(TxPythOracle),
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     ReservedBeacon,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     ReservedJoin,
+    #[serde(rename(deserialize = "faucet"))]
     Faucet(TxFaucet),
+    #[serde(rename(deserialize = "agentWalletCreation"))]
     AgentWalletCreation(TxAgentWalletCreation),
+    #[serde(rename(deserialize = "updateUserSettings"))]
     UpdateUserSettings(TxUpdateUserSettings),
+    #[serde(rename(deserialize = "whitelistFaucet"))]
     WhitelistFaucet(TxWhitelistFaucet),
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved20,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved21,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved22,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved23,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved24,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved25,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved26,
     #[serde(rename = "createSubAccount")]
     CreateSubAccount(TxCreateSubAccount),
@@ -734,36 +885,52 @@ enum TxAction {
     #[serde(rename = "renameSubAccount")]
     RenameSubAccount(TxRenameSubAccount),
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved38,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved39,
+    #[serde(rename(deserialize = "abc"))]
     ApproveCommissionFee(TxApproveCommissionFee),
+    #[serde(rename(deserialize = "rbc"))]
     RevokeCommissionFee(TxRevokeCommissionFee),
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved42,
     #[serde(rename = "liq")]
-    UpdateLiquidatorConfig(TxLiquidatorConfig),
+    UpdateLiquidatorConfig(LiquidatorConfig),
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved44,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved45,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved46,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved47,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved48,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved49,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved50,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved51,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved52,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved53,
     #[allow(dead_code)]
+    #[serde(skip_deserializing)]
     Reserved54,
 }
 
@@ -796,7 +963,7 @@ fn order_item_to_tx_action(item: &OrderItem) -> Result<TxAction> {
                 is_buy: order.is_buy,
                 price: order.price,
                 size: order.size,
-                tif: TxTimeInForce::from(tif),
+                tif,
                 reduce_only: order.reduce_only,
                 iso: order.iso,
                 commission: order.commission.map(TxCommission::try_from).transpose()?,
@@ -821,11 +988,19 @@ fn order_item_to_tx_action(item: &OrderItem) -> Result<TxAction> {
                 }))
             }
         },
-        OrderItem::Modify(modify) => Ok(TxAction::ModifyOrder(TxModifyOrder {
-            order_id: modify.order_id,
-            symbol: modify.symbol.clone(),
-            amount: modify.amount,
-        })),
+        OrderItem::Modify(modify) => {
+            let fixed_amount = (modify.amount * SCALE).round();
+            if !(1.0..u64::MAX as f64).contains(&fixed_amount) {
+                return Err(Error::InvalidOrder(
+                    "modify size must be positive and fit the SDK fixed-point range".into(),
+                ));
+            }
+            Ok(TxAction::ModifyOrder(TxModifyOrder {
+                order_id: modify.order_id,
+                symbol: modify.symbol.clone(),
+                fixed_amount: fixed_amount as u64,
+            }))
+        }
         OrderItem::Cancel(cancel) => Ok(TxAction::Cancel(TxCancelOrder {
             symbol: cancel.symbol.clone(),
             oid: cancel.order_id,
@@ -843,7 +1018,7 @@ fn order_item_to_tx_action(item: &OrderItem) -> Result<TxAction> {
             commission: stop.commission.map(TxCommission::try_from).transpose()?,
             slippage: stop.slippage,
         })),
-        OrderItem::TakeProfit(tp) => Ok(TxAction::TakeProfit(TxTakeProfit {
+        OrderItem::TakeProfit(tp) => Ok(TxAction::TakeProfit(TxStop {
             symbol: tp.symbol.clone(),
             is_buy: tp.is_buy,
             size: tp.size,
@@ -1019,14 +1194,11 @@ fn action_to_tx_actions(action: &Action) -> Result<Vec<TxAction>> {
             })])
         }
         Action::UpdateMultisigPolicy(action) => Ok(vec![TxAction::UpdateMultisigPolicy(
-            TxUpdateMultisigPolicy {
-                multisig: action.multisig,
-                signers: action.signers.clone(),
-                threshold: action.threshold,
-                time_lock_secs: action.time_lock_secs,
-                proposal_lifetime_secs: action.proposal_lifetime_secs,
-            },
+            MultisigPolicyPatch::from(action).into(),
         )]),
+        Action::MultisigPolicyPatch(action) => {
+            Ok(vec![TxAction::UpdateMultisigPolicy(action.clone().into())])
+        }
         Action::ApproveCommissionFee(action) => {
             if action.max_fee == 0 || action.max_fee > MAX_COMMISSION_FEE_BPS {
                 return Err(Error::InvalidOrder(
@@ -1046,29 +1218,7 @@ fn action_to_tx_actions(action: &Action) -> Result<Vec<TxAction>> {
             })])
         }
         Action::UpdateLiquidatorConfig(config) => {
-            Ok(vec![TxAction::UpdateLiquidatorConfig(TxLiquidatorConfig {
-                cross_exposure: config.cross_exposure,
-                scoring_skew: config.scoring_skew,
-                toxicity: config.toxicity,
-                urgency_size_fraction: config.urgency_size_fraction,
-                sweep_sds: config.sweep_sds,
-                instruments: config
-                    .sorted_instruments()
-                    .into_iter()
-                    .map(|i| TxLiquidatorInstrumentConfig {
-                        symbol: i.symbol.clone(),
-                        max_exposure: i.max_exposure,
-                        reserve: i.reserve,
-                        rfactor: i.rfactor,
-                        volume_percent: i.volume_percent,
-                        volume_min: i.volume_min,
-                        volume_rampup: i.volume_rampup,
-                        max_sweep_bps: i.max_sweep_bps,
-                        max_adl_notional: i.max_adl_notional,
-                        max_adl_percent: i.max_adl_percent,
-                    })
-                    .collect(),
-            })])
+            Ok(vec![TxAction::UpdateLiquidatorConfig(config.clone())])
         }
     }
 }
@@ -1109,13 +1259,40 @@ pub(crate) fn serialize_actions_for_sdk_signing(
     for action in actions {
         tx_actions.extend(action_to_tx_actions(action)?);
     }
-    if tx_actions.is_empty() {
+    serialize_tx_actions_for_sdk_signing(&tx_actions, signature_domain, nonce, account, out)
+}
+
+/// Reconstruct V12 signing bytes from the compact action JSON returned by preparation.
+pub(crate) fn serialize_prepared_actions(
+    actions: &[serde_json::Value],
+    signature_domain: SignatureDomain,
+    nonce: u64,
+    account: &Pubkey,
+) -> Result<Vec<u8>> {
+    let actions = actions
+        .iter()
+        .map(TxAction::deserialize)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| Error::SigningFailed(format!("invalid prepared action: {error}")))?;
+    let mut out = Vec::new();
+    serialize_tx_actions_for_sdk_signing(&actions, signature_domain, nonce, account, &mut out)?;
+    Ok(out)
+}
+
+fn serialize_tx_actions_for_sdk_signing(
+    actions: &[TxAction],
+    signature_domain: SignatureDomain,
+    nonce: u64,
+    account: &Pubkey,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if actions.is_empty() {
         return Err(Error::EmptyOrders);
     }
 
     out.clear();
-    out.extend_from_slice(&12u32.to_le_bytes());
-    bincode::serialize_into(&mut *out, &tx_actions)
+    out.extend_from_slice(&SIGNING_VERSION.to_le_bytes());
+    bincode::serialize_into(&mut *out, actions)
         .map_err(|e| Error::SerializationError(e.to_string()))?;
     out.extend_from_slice(&nonce.to_le_bytes());
     out.extend_from_slice(account.as_bytes());
@@ -1133,7 +1310,7 @@ fn order_item_to_order_hash_action(item: &OrderItem) -> Result<Option<TxOrderHas
                     is_buy: order.is_buy,
                     price: order.price,
                     size: order.size,
-                    tif: TxTimeInForce::from(tif),
+                    tif,
                     reduce_only: order.reduce_only,
                     iso: order.iso,
                 })))
@@ -1187,6 +1364,37 @@ pub(crate) fn compute_order_item_id_with_seqno(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modify_rejects_sizes_outside_the_sdk_fixed_point_range() {
+        let account = Pubkey::from_bytes([1; 32]);
+        let order_id = Hash::from_bytes([9; 32]);
+        for amount in [
+            0.0,
+            -1.0,
+            1e-10,
+            f64::NAN,
+            f64::INFINITY,
+            u64::MAX as f64 / SCALE,
+        ] {
+            let action = Action::Order {
+                orders: vec![Modify::new(order_id, "BTC-USD", amount).into()],
+            };
+            assert!(
+                matches!(
+                    serialize_for_sdk_signing(
+                        &action,
+                        SignatureDomain::Devnet,
+                        42,
+                        &account,
+                        &mut Vec::new()
+                    ),
+                    Err(Error::InvalidOrder(_))
+                ),
+                "amount {amount} must fail"
+            );
+        }
+    }
 
     #[test]
     fn transfers_use_v12_and_bind_the_iso_symbol() {
@@ -1320,10 +1528,19 @@ mod tests {
             max_sweep_bps: 100.0,
             max_adl_notional: 0.0,
             max_adl_percent: 0.0,
+            ..Default::default()
         };
-        LiquidatorConfig::new(15e6, 0.5, 0.0, 0.25, 2.0)
-            .with_instrument(inst("BTC-USD", 10e6))
-            .with_instrument(inst("ETH-USD", 5e6))
+        LiquidatorConfig {
+            price_to_sweep: true,
+            ..LiquidatorConfig::new(15e6, 0.5, 0.0, 0.25, 2.0)
+        }
+        .with_instrument(LiquidatorInstrumentConfig {
+            execution_mode: LiquidatorExecutionMode::Dump,
+            dump_retry_secs: 90,
+            apply_reserve: true,
+            ..inst("BTC-USD", 10e6)
+        })
+        .with_instrument(inst("ETH-USD", 5e6))
     }
 
     #[test]
@@ -1446,7 +1663,7 @@ mod tests {
         serialize_for_sdk_signing(&action, SignatureDomain::Devnet, 42, &account, &mut out)
             .unwrap();
 
-        assert_eq!(out.len(), 279);
+        assert_eq!(out.len(), 306);
 
         let f64_at = |o: usize| f64::from_le_bytes(out[o..o + 8].try_into().unwrap());
         let u64_at = |o: usize| u64::from_le_bytes(out[o..o + 8].try_into().unwrap());
@@ -1458,26 +1675,33 @@ mod tests {
         assert_eq!(f64_at(32), 0.0);
         assert_eq!(f64_at(40), 0.25);
         assert_eq!(f64_at(48), 2.0);
-        assert_eq!(u64_at(56), 2);
+        assert_eq!(out[56], 1);
+        assert_eq!(u64_at(57), 2);
 
-        assert_eq!(u64_at(64), 7);
-        assert_eq!(&out[72..79], b"BTC-USD");
-        assert_eq!(f64_at(79), 10e6);
-        assert_eq!(f64_at(87), 50.0);
-        assert_eq!(f64_at(95), 0.25);
-        assert_eq!(f64_at(103), 5.0);
-        assert_eq!(f64_at(111), 1.0);
-        assert_eq!(u64_at(119), 0);
-        assert_eq!(f64_at(127), 100.0);
-        assert_eq!(f64_at(135), 0.0);
-        assert_eq!(f64_at(143), 0.0);
+        assert_eq!(u64_at(65), 7);
+        assert_eq!(&out[73..80], b"BTC-USD");
+        assert_eq!(u32::from_le_bytes(out[80..84].try_into().unwrap()), 2);
+        assert_eq!(u64_at(84), 90);
+        assert_eq!(f64_at(92), 10e6);
+        assert_eq!(f64_at(100), 50.0);
+        assert_eq!(f64_at(108), 0.25);
+        assert_eq!(f64_at(116), 5.0);
+        assert_eq!(f64_at(124), 1.0);
+        assert_eq!(u64_at(132), 0);
+        assert_eq!(f64_at(140), 100.0);
+        assert_eq!(f64_at(148), 0.0);
+        assert_eq!(f64_at(156), 0.0);
+        assert_eq!(out[164], 1);
 
-        assert_eq!(&out[159..166], b"ETH-USD");
-        assert_eq!(f64_at(166), 5e6);
+        assert_eq!(&out[173..180], b"ETH-USD");
+        assert_eq!(u32::from_le_bytes(out[180..184].try_into().unwrap()), 0);
+        assert_eq!(u64_at(184), 60);
+        assert_eq!(f64_at(192), 5e6);
+        assert_eq!(out[264], 0);
 
-        assert_eq!(u64_at(238), 42);
-        assert_eq!(&out[246..278], account.as_bytes());
-        assert_eq!(out[278], SignatureDomain::Devnet as u8);
+        assert_eq!(u64_at(265), 42);
+        assert_eq!(&out[273..305], account.as_bytes());
+        assert_eq!(out[305], SignatureDomain::Devnet as u8);
     }
 
     #[test]
@@ -1495,7 +1719,7 @@ mod tests {
 
         assert_eq!(
             signed.signature,
-            "zGSdhf6TcaNhXEvHJLYoECz6Suat8cXy3A4kQVvA3KYXe6cyFzkh4mSK9coKs1799KXF5UCQFs6CT1M1acQ3nbT"
+            "78nd5fyUJxv1HmLwtR2sDXz2y57KVZ8EsmaayDqQSCkJbqQd8z4B1SKvGrj94dCB5hCpUSUkR1T7DTGrm2jxT5c"
         );
     }
 

@@ -252,21 +252,10 @@ impl NativeSigner {
         &self,
         prepared: PreparedMessageOutput,
     ) -> Result<SignedTransactionOutput> {
-        let signer = self.pubkey();
-        if prepared.signer != signer {
-            return Err(Error::from_reason(format!(
-                "Prepared message signer {} does not match NativeSigner pubkey {}",
-                prepared.signer, signer
-            )));
-        }
-
-        if prepared.message_bytes.last().copied() != Some(self.inner.signature_domain() as u8) {
-            return Err(Error::from_reason(
-                "Prepared message network domain does not match signer",
-            ));
-        }
-        let signature = self.inner.sign_bytes(&prepared.message_bytes);
-        finalize_prepared_transaction(prepared, signature)
+        self.inner
+            .sign_prepared(prepared.try_into()?)
+            .map(Into::into)
+            .map_err(|error| Error::from_reason(error.to_string()))
     }
 
     // ========================================================================
@@ -477,7 +466,7 @@ impl NativeSigner {
     ) -> Result<SignedTransactionOutput> {
         let signed = self
             .inner
-            .sign_update_liquidator_config(config.into(), parse_optional_nonce(nonce)?)
+            .sign_update_liquidator_config(config.try_into()?, parse_optional_nonce(nonce)?)
             .map_err(|e| Error::from_reason(e.to_string()))?;
 
         Ok(signed.into())
@@ -710,6 +699,9 @@ pub struct OrderInput {
     pub size: Option<f64>,
     pub reduce_only: Option<bool>,
     pub iso: Option<bool>,
+    /// Resolved isolated lane address for order ID prediction.
+    #[serde(rename = "isoAccount")]
+    pub iso_account: Option<String>,
     #[napi(js_name = "builderCode")]
     #[serde(rename = "builderCode")]
     pub builder_code: Option<BuilderCodeInput>,
@@ -765,6 +757,9 @@ pub struct LeverageSetting {
 #[derive(Debug)]
 pub struct LiquidatorInstrumentInput {
     pub symbol: String,
+    #[napi(ts_type = "\"normal\" | \"paused\" | \"dump\"")]
+    pub execution_mode: Option<String>,
+    pub dump_retry_secs: Option<f64>,
     pub max_exposure: f64,
     pub reserve: f64,
     pub rfactor: f64,
@@ -774,6 +769,7 @@ pub struct LiquidatorInstrumentInput {
     pub max_sweep_bps: f64,
     pub max_adl_notional: f64,
     pub max_adl_percent: f64,
+    pub apply_reserve: Option<bool>,
 }
 
 #[napi(object)]
@@ -784,38 +780,64 @@ pub struct LiquidatorConfigInput {
     pub toxicity: f64,
     pub urgency_size_fraction: f64,
     pub sweep_sds: f64,
+    pub price_to_sweep: Option<bool>,
     pub instruments: Vec<LiquidatorInstrumentInput>,
 }
 
-impl From<LiquidatorConfigInput> for LiquidatorConfig {
-    fn from(input: LiquidatorConfigInput) -> Self {
-        Self {
+impl TryFrom<LiquidatorConfigInput> for LiquidatorConfig {
+    type Error = Error;
+
+    fn try_from(input: LiquidatorConfigInput) -> Result<Self> {
+        Ok(Self {
             cross_exposure: input.cross_exposure,
             scoring_skew: input.scoring_skew,
             toxicity: input.toxicity,
             urgency_size_fraction: input.urgency_size_fraction,
             sweep_sds: input.sweep_sds,
+            price_to_sweep: input.price_to_sweep.unwrap_or_default(),
             instruments: input
                 .instruments
                 .into_iter()
-                .map(|i| LiquidatorInstrumentConfig {
-                    symbol: i.symbol,
-                    max_exposure: i.max_exposure,
-                    reserve: i.reserve,
-                    rfactor: i.rfactor,
-                    volume_percent: i.volume_percent,
-                    volume_min: i.volume_min,
-                    volume_rampup: if i.volume_rampup > 0.0 {
-                        i.volume_rampup as u64
-                    } else {
-                        0
-                    },
-                    max_sweep_bps: i.max_sweep_bps,
-                    max_adl_notional: i.max_adl_notional,
-                    max_adl_percent: i.max_adl_percent,
+                .map(|i| {
+                    let execution_mode = i
+                        .execution_mode
+                        .as_deref()
+                        .map(str::parse)
+                        .transpose()
+                        .map_err(Error::from_reason)?
+                        .unwrap_or_default();
+                    let dump_retry_secs = i
+                        .dump_retry_secs
+                        .unwrap_or(LiquidatorInstrumentConfig::DEFAULT_DUMP_RETRY_SECS as f64);
+                    if !(0.0..=9_007_199_254_740_991.0).contains(&dump_retry_secs)
+                        || dump_retry_secs.fract() != 0.0
+                    {
+                        return Err(Error::from_reason(
+                            "dumpRetrySecs must be an unsigned safe integer",
+                        ));
+                    }
+                    Ok(LiquidatorInstrumentConfig {
+                        symbol: i.symbol,
+                        execution_mode,
+                        dump_retry_secs: dump_retry_secs as u64,
+                        max_exposure: i.max_exposure,
+                        reserve: i.reserve,
+                        rfactor: i.rfactor,
+                        volume_percent: i.volume_percent,
+                        volume_min: i.volume_min,
+                        volume_rampup: if i.volume_rampup > 0.0 {
+                            i.volume_rampup as u64
+                        } else {
+                            0
+                        },
+                        max_sweep_bps: i.max_sweep_bps,
+                        max_adl_notional: i.max_adl_notional,
+                        max_adl_percent: i.max_adl_percent,
+                        apply_reserve: i.apply_reserve.unwrap_or_default(),
+                    })
                 })
-                .collect(),
-        }
+                .collect::<Result<Vec<_>>>()?,
+        })
     }
 }
 
@@ -874,10 +896,34 @@ impl From<bulk_keychain::SignedTransaction> for SignedTransactionOutput {
     }
 }
 
+impl OrderInput {
+    fn into_nested_item(self) -> Result<OrderItem> {
+        if self.on_fill.is_some() {
+            return Err(Error::from_reason("nested onFill is not supported"));
+        }
+        self.try_into()
+    }
+}
+
 impl TryFrom<OrderInput> for OrderItem {
     type Error = Error;
 
-    fn try_from(input: OrderInput) -> Result<Self> {
+    fn try_from(mut input: OrderInput) -> Result<Self> {
+        if let Some(on_fill) = input.on_fill.take() {
+            if on_fill.actions.is_empty() {
+                return Err(Error::from_reason(
+                    "onFill requires at least one consequent action",
+                ));
+            }
+            let trigger = Box::new(input.try_into()?);
+            let actions = on_fill
+                .actions
+                .into_iter()
+                .map(OrderInput::into_nested_item)
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(OrderItem::OnFill(OnFill { trigger, actions }));
+        }
+
         match input.item_type.as_str() {
             "order" => {
                 let symbol = input
@@ -899,17 +945,9 @@ impl TryFrom<OrderInput> for OrderItem {
                     Some(ot) => match ot.type_name.as_str() {
                         "limit" => {
                             let tif_str = ot.tif.as_deref().unwrap_or("GTC");
-                            let tif = match tif_str.to_uppercase().as_str() {
-                                "GTC" => TimeInForce::Gtc,
-                                "IOC" => TimeInForce::Ioc,
-                                "ALO" => TimeInForce::Alo,
-                                _ => {
-                                    return Err(Error::from_reason(format!(
-                                        "Invalid tif: {}",
-                                        tif_str
-                                    )))
-                                }
-                            };
+                            let tif = tif_str.to_ascii_uppercase().parse().map_err(|_| {
+                                Error::from_reason(format!("Invalid tif: {tif_str}"))
+                            })?;
                             OrderType::limit(tif)
                         }
                         "trigger" | "market" => OrderType::Trigger {
@@ -939,6 +977,12 @@ impl TryFrom<OrderInput> for OrderItem {
                     size,
                     reduce_only,
                     iso,
+                    iso_account: input
+                        .iso_account
+                        .as_deref()
+                        .map(Pubkey::from_base58)
+                        .transpose()
+                        .map_err(|e| Error::from_reason(format!("Invalid isoAccount: {e}")))?,
                     order_type,
                     client_id: None,
                     commission: parse_builder_code(input.builder_code)?,
@@ -1080,8 +1124,10 @@ impl TryFrom<OrderInput> for OrderItem {
                 let raw_actions = input
                     .actions
                     .ok_or_else(|| Error::from_reason("trig.actions is required"))?;
-                let actions: Result<Vec<OrderItem>> =
-                    raw_actions.into_iter().map(|a| a.try_into()).collect();
+                let actions: Result<Vec<OrderItem>> = raw_actions
+                    .into_iter()
+                    .map(OrderInput::into_nested_item)
+                    .collect();
                 Ok(OrderItem::TriggerBasket(TriggerBasket {
                     symbol,
                     is_buy,
@@ -1267,34 +1313,14 @@ pub fn prepare_order(order: OrderInput, options: PrepareOptions) -> Result<Prepa
         .map_err(|e| Error::from_reason(e.to_string()))?;
     let nonce = parse_optional_nonce(options.nonce)?;
 
-    // If onFill is present, wrap the parent inline as the OnFill trigger.
-    let on_fill_input = order.on_fill;
-    let order_no_fill = OrderInput {
-        on_fill: None,
-        ..order
-    };
-
-    let prepared = if let Some(of) = on_fill_input {
-        let parent: OrderItem = order_no_fill.try_into()?;
-        let consequents: Result<Vec<OrderItem>> =
-            of.actions.into_iter().map(|a| a.try_into()).collect();
-        let of_item = OrderItem::OnFill(OnFill {
-            trigger: Box::new(parent),
-            actions: consequents?,
-        });
-        prepare_message(of_item, signature_domain, &account, signer.as_ref(), nonce)
-            .map_err(|e| Error::from_reason(e.to_string()))?
-    } else {
-        let order_item: OrderItem = order_no_fill.try_into()?;
-        prepare_message(
-            order_item,
-            signature_domain,
-            &account,
-            signer.as_ref(),
-            nonce,
-        )
-        .map_err(|e| Error::from_reason(e.to_string()))?
-    };
+    let prepared = prepare_message(
+        order.try_into()?,
+        signature_domain,
+        &account,
+        signer.as_ref(),
+        nonce,
+    )
+    .map_err(|e| Error::from_reason(e.to_string()))?;
 
     Ok(prepared.into())
 }
@@ -1436,7 +1462,7 @@ pub fn prepare_update_liquidator_config(
     let nonce = parse_optional_nonce(options.nonce)?;
 
     let prepared = core_prepare_update_liquidator_config(
-        config.into(),
+        config.try_into()?,
         signature_domain,
         &account,
         signer.as_ref(),
@@ -1872,7 +1898,7 @@ impl TryFrom<WalletPreparedMessageOutput> for bulk_keychain::WalletPreparedMessa
     }
 }
 
-/// Select explicit wallet signing bytes for an original trusted raw preparation.
+/// Verify the raw preparation and select the wallet signing encoding.
 #[napi]
 pub fn prepare_wallet_message(
     prepared: PreparedMessageOutput,

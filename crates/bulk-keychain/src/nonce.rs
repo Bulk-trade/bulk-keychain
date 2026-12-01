@@ -27,7 +27,6 @@ pub enum NonceStrategy {
 pub struct NonceManager {
     strategy: NonceStrategy,
     counter: AtomicU64,
-    last_timestamp: AtomicU64,
 }
 
 impl NonceManager {
@@ -36,7 +35,6 @@ impl NonceManager {
         Self {
             strategy,
             counter: AtomicU64::new(0),
-            last_timestamp: AtomicU64::new(0),
         }
     }
 
@@ -58,36 +56,16 @@ impl NonceManager {
     /// Get the next nonce
     pub fn next(&self) -> u64 {
         match self.strategy {
-            NonceStrategy::Timestamp => current_timestamp_nanos(),
-            NonceStrategy::Counter => self.counter.fetch_add(1, Ordering::SeqCst),
-            NonceStrategy::TimestampWithCounter => self.next_hf(),
-        }
-    }
-
-    /// High-frequency nonce: ensures strictly increasing values
-    /// while remaining based on Unix nanoseconds.
-    fn next_hf(&self) -> u64 {
-        let now = current_timestamp_nanos();
-        let mut previous = self.last_timestamp.load(Ordering::Acquire);
-
-        loop {
-            let next = now.max(previous.saturating_add(1));
-            match self.last_timestamp.compare_exchange_weak(
-                previous,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return next,
-                Err(actual) => previous = actual,
+            NonceStrategy::Timestamp | NonceStrategy::TimestampWithCounter => {
+                current_timestamp_nanos()
             }
+            NonceStrategy::Counter => self.counter.fetch_add(1, Ordering::SeqCst),
         }
     }
 
     /// Reset the counter (useful for testing)
     pub fn reset(&self) {
         self.counter.store(0, Ordering::SeqCst);
-        self.last_timestamp.store(0, Ordering::SeqCst);
     }
 }
 
@@ -135,13 +113,17 @@ pub fn current_timestamp_micros() -> u64 {
     }
 }
 
-fn monotonic_timestamp_nanos(candidate: u64, last: &AtomicU64) -> u64 {
+fn reserve_monotonic_nanos(candidate: u64, count: u64, last: &AtomicU64) -> Result<u64> {
     let mut previous = last.load(Ordering::Acquire);
 
     loop {
-        let next = candidate.max(previous.saturating_add(1));
-        match last.compare_exchange_weak(previous, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return next,
+        let base = candidate.max(previous.checked_add(1).ok_or(Error::NonceRangeOverflow)?);
+        // Publish the last nonce in the batch before handing out the first.
+        let end = base
+            .checked_add(count - 1)
+            .ok_or(Error::NonceRangeOverflow)?;
+        match last.compare_exchange_weak(previous, end, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(base),
             Err(actual) => previous = actual,
         }
     }
@@ -151,6 +133,10 @@ fn monotonic_timestamp_nanos(candidate: u64, last: &AtomicU64) -> u64 {
 /// when the platform clock cannot distinguish consecutive calls.
 #[inline]
 pub fn current_timestamp_nanos() -> u64 {
+    reserve_timestamp_nanos(1).expect("nonce range exhausted")
+}
+
+fn reserve_timestamp_nanos(count: u64) -> Result<u64> {
     #[cfg(target_arch = "wasm32")]
     let candidate = current_timestamp_millis()
         .checked_mul(1_000_000)
@@ -164,7 +150,20 @@ pub fn current_timestamp_nanos() -> u64 {
         .try_into()
         .expect("Unix timestamp in nanoseconds exceeds u64");
 
-    monotonic_timestamp_nanos(candidate, &LAST_TIMESTAMP_NANOS)
+    reserve_monotonic_nanos(candidate, count, &LAST_TIMESTAMP_NANOS)
+}
+
+/// Select the first nonce for a non-empty batch. Automatic batches use the
+/// current Unix timestamp in nanoseconds for the exchange's age check.
+pub(crate) fn batch_base_nonce(base_nonce: Option<u64>, len: usize) -> Result<u64> {
+    debug_assert!(len > 0);
+    let count = len as u64;
+    if let Some(base) = base_nonce {
+        base.checked_add(count - 1)
+            .ok_or(Error::NonceRangeOverflow)?;
+        return Ok(base);
+    }
+    reserve_timestamp_nanos(count)
 }
 
 /// Parse a transaction nonce from its exact decimal-string representation.
@@ -247,9 +246,20 @@ mod tests {
     #[test]
     fn test_nanosecond_clock_handles_same_tick_monotonically() {
         let last = AtomicU64::new(0);
-        assert_eq!(monotonic_timestamp_nanos(123, &last), 123);
-        assert_eq!(monotonic_timestamp_nanos(123, &last), 124);
-        assert_eq!(monotonic_timestamp_nanos(122, &last), 125);
+        assert_eq!(reserve_monotonic_nanos(123, 3, &last).unwrap(), 123);
+        assert_eq!(reserve_monotonic_nanos(123, 1, &last).unwrap(), 126);
+        assert_eq!(reserve_monotonic_nanos(122, 2, &last).unwrap(), 127);
+        assert_eq!(reserve_monotonic_nanos(130, 1, &last).unwrap(), 130);
+    }
+
+    #[test]
+    fn test_batch_nonce_overflow_does_not_change_allocator() {
+        let last = AtomicU64::new(u64::MAX - 1);
+        assert!(reserve_monotonic_nanos(123, 2, &last).is_err());
+        assert_eq!(reserve_monotonic_nanos(123, 1, &last).unwrap(), u64::MAX);
+        assert!(reserve_monotonic_nanos(123, 1, &last).is_err());
+        assert!(batch_base_nonce(Some(u64::MAX), 2).is_err());
+        assert_eq!(batch_base_nonce(Some(u64::MAX), 1).unwrap(), u64::MAX);
     }
 
     #[test]

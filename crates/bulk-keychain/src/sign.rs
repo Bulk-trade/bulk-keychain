@@ -1,6 +1,7 @@
 //! Transaction signing.
 
-use crate::order_id::compute_order_item_id_at_index;
+use crate::order_id::predict_order_item_id_at_index;
+use crate::prepare::order_item_to_json;
 use crate::sdk_compat::serialize_for_sdk_signing;
 use crate::types::*;
 use crate::{Error, Keypair, NonceManager, Result};
@@ -113,6 +114,32 @@ impl Signer {
         bs58::encode(signature.to_bytes()).into_string()
     }
 
+    /// Sign a prepared transaction after checking its actions and configured signer.
+    pub fn sign_prepared(&self, prepared: crate::PreparedMessage) -> Result<SignedTransaction> {
+        let domain = crate::prepare::validate_prepared_message(&prepared)?;
+        self.check_prepared_signer(&prepared, domain)?;
+        let signature = self.sign_bytes(&prepared.message_bytes);
+        crate::prepare::finalize_with_message(prepared, &signature, None)
+    }
+
+    pub(crate) fn check_prepared_signer(
+        &self,
+        prepared: &crate::PreparedMessage,
+        domain: SignatureDomain,
+    ) -> Result<()> {
+        if domain != self.signature_domain() {
+            return Err(Error::SigningFailed(
+                "prepared message network domain does not match signer".into(),
+            ));
+        }
+        if Pubkey::from_base58(&prepared.signer)? != self.pubkey() {
+            return Err(Error::SigningFailed(
+                "prepared message signer does not match signer public key".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn next_nonce(&self) -> u64 {
         self.nonce_manager
             .as_ref()
@@ -152,7 +179,7 @@ impl Signer {
         let actions = self.action_to_json(action)?;
 
         Ok(SignedTransaction {
-            version: 12,
+            version: crate::sdk_compat::SIGNING_VERSION,
             actions,
             nonce,
             account: account.to_base58(),
@@ -186,7 +213,7 @@ impl Signer {
             return Ok(vec![]);
         }
 
-        let base = base_nonce.unwrap_or_else(crate::nonce::current_timestamp_nanos);
+        let base = crate::nonce::batch_base_nonce(base_nonce, items.len())?;
         if items.len() < PARALLEL_THRESHOLD {
             items
                 .into_iter()
@@ -221,7 +248,7 @@ impl Signer {
         let signer_pubkey = self.keypair.pubkey();
         let order_id = if self.compute_order_id {
             let mut scratch = Vec::with_capacity(96);
-            compute_order_item_id_at_index(&item, 0, nonce, &account, &mut scratch)
+            predict_order_item_id_at_index(&item, 0, nonce, &account, &mut scratch)
                 .map(|id| id.to_base58())
         } else {
             None
@@ -241,7 +268,7 @@ impl Signer {
         let actions = self.action_to_json(&action)?;
 
         Ok(SignedTransaction {
-            version: 12,
+            version: crate::sdk_compat::SIGNING_VERSION,
             actions,
             nonce,
             account: account.to_base58(),
@@ -533,6 +560,16 @@ impl Signer {
         self.sign_action_self(&action, nonce)
     }
 
+    /// Sign an update to the specified multisig policy fields.
+    pub fn sign_multisig_policy_patch(
+        &mut self,
+        patch: MultisigPolicyPatch,
+        nonce: Option<u64>,
+    ) -> Result<SignedTransaction> {
+        let nonce = nonce.unwrap_or_else(|| self.next_nonce());
+        self.sign_action_self(&Action::MultisigPolicyPatch(patch), nonce)
+    }
+
     /// Deprecated compatibility alias.
     #[deprecated(
         since = "0.2.0",
@@ -557,7 +594,7 @@ impl Signer {
             return Ok(vec![]);
         }
 
-        let base = base_nonce.unwrap_or_else(crate::nonce::current_timestamp_nanos);
+        let base = crate::nonce::batch_base_nonce(base_nonce, order_batches.len())?;
         if order_batches.len() < PARALLEL_THRESHOLD {
             order_batches
                 .into_iter()
@@ -586,7 +623,7 @@ impl Signer {
         let signer_pubkey = self.keypair.pubkey();
         let order_id = if self.compute_order_id && orders.len() == 1 {
             let mut scratch = Vec::with_capacity(96);
-            compute_order_item_id_at_index(&orders[0], 0, nonce, &account, &mut scratch)
+            predict_order_item_id_at_index(&orders[0], 0, nonce, &account, &mut scratch)
                 .map(|id| id.to_base58())
         } else {
             None
@@ -596,7 +633,7 @@ impl Signer {
             let mut ids = Vec::with_capacity(orders.len());
             for (idx, item) in orders.iter().enumerate() {
                 if let Some(id) =
-                    compute_order_item_id_at_index(item, idx as u32, nonce, &account, &mut scratch)
+                    predict_order_item_id_at_index(item, idx as u32, nonce, &account, &mut scratch)
                 {
                     ids.push(id.to_base58());
                 }
@@ -623,7 +660,7 @@ impl Signer {
         let actions = self.action_to_json(&action)?;
 
         Ok(SignedTransaction {
-            version: 12,
+            version: crate::sdk_compat::SIGNING_VERSION,
             actions,
             nonce,
             account: account.to_base58(),
@@ -643,7 +680,7 @@ impl Signer {
         match action {
             Action::Order { orders } if orders.len() == 1 => {
                 let mut scratch = Vec::with_capacity(96);
-                compute_order_item_id_at_index(&orders[0], 0, nonce, account, &mut scratch)
+                predict_order_item_id_at_index(&orders[0], 0, nonce, account, &mut scratch)
                     .map(|id| id.to_base58())
             }
             _ => None,
@@ -661,7 +698,7 @@ impl Signer {
                 let mut scratch = Vec::with_capacity(96);
                 let mut ids = Vec::with_capacity(orders.len());
                 for (idx, item) in orders.iter().enumerate() {
-                    if let Some(id) = compute_order_item_id_at_index(
+                    if let Some(id) = predict_order_item_id_at_index(
                         item,
                         idx as u32,
                         nonce,
@@ -683,10 +720,7 @@ impl Signer {
 
     fn action_to_json(&self, action: &Action) -> Result<Vec<serde_json::Value>> {
         match action {
-            Action::Order { orders } => orders
-                .iter()
-                .map(|item| self.order_item_to_json(item))
-                .collect(),
+            Action::Order { orders } => orders.iter().map(order_item_to_json).collect(),
             Action::Faucet(faucet) => {
                 let mut faucet_obj = json!({ "u": faucet.user.to_base58() });
                 if let Some(amount) = faucet.amount {
@@ -790,12 +824,7 @@ impl Signer {
                 for inner in &action.actions {
                     inner_actions.extend(self.action_to_json(inner)?);
                 }
-                Ok(vec![json!({
-                    "msp": {
-                        "m": action.multisig.to_base58(),
-                        "a": inner_actions,
-                    }
-                })])
+                Ok(vec![action.to_action_json(inner_actions)])
             }
             Action::MultisigApprove(action) => Ok(vec![json!({
                 "msa": {
@@ -821,15 +850,9 @@ impl Signer {
                     "p": action.proposal_id,
                 }
             })]),
-            Action::UpdateMultisigPolicy(action) => Ok(vec![json!({
-                "msu": {
-                    "m": action.multisig.to_base58(),
-                    "signers": action.signers.iter().map(Pubkey::to_base58).collect::<Vec<_>>(),
-                    "threshold": action.threshold,
-                    "timeLockSecs": action.time_lock_secs,
-                    "proposalLifetimeSecs": action.proposal_lifetime_secs,
-                }
-            })]),
+            Action::UpdateMultisigPolicy(_) | Action::MultisigPolicyPatch(_) => {
+                crate::prepare::action_to_json(action)
+            }
             Action::ApproveCommissionFee(action) => Ok(vec![json!({
                 "abc": {
                     "to": action.to.to_base58(),
@@ -841,171 +864,8 @@ impl Signer {
                     "to": action.to.to_base58()
                 }
             })]),
-            Action::UpdateLiquidatorConfig(config) => {
-                Ok(vec![json!({ "liq": liquidator_config_to_json(config) })])
-            }
+            Action::UpdateLiquidatorConfig(config) => Ok(vec![json!({ "liq": config })]),
         }
-    }
-
-    fn order_item_to_json(&self, item: &OrderItem) -> Result<serde_json::Value> {
-        match item {
-            OrderItem::Order(order) => match &order.order_type {
-                OrderType::Limit { tif } => {
-                    let tif_str = match tif {
-                        TimeInForce::Gtc => "GTC",
-                        TimeInForce::Ioc => "IOC",
-                        TimeInForce::Alo => "ALO",
-                    };
-                    let mut body = json!({
-                        "c": order.symbol,
-                        "b": order.is_buy,
-                        "px": order.price,
-                        "sz": order.size,
-                        "tif": tif_str,
-                        "r": order.reduce_only,
-                        "i": order.iso
-                    });
-                    if let Some(commission) = order.commission {
-                        body["builderCode"] = json!({
-                            "to": commission.to.to_base58(),
-                            "fee": commission.fee
-                        });
-                    }
-                    Ok(json!({ "l": body }))
-                }
-                OrderType::Trigger {
-                    is_market,
-                    trigger_px: _,
-                } => {
-                    if !is_market {
-                        return Err(Error::InvalidOrder(
-                            "trigger orders are not supported by BULK API; use market".to_string(),
-                        ));
-                    }
-                    let mut body = json!({
-                        "c": order.symbol,
-                        "b": order.is_buy,
-                        "sz": order.size,
-                        "r": order.reduce_only,
-                        "i": order.iso
-                    });
-                    if let Some(commission) = order.commission {
-                        body["builderCode"] = json!({
-                            "to": commission.to.to_base58(),
-                            "fee": commission.fee
-                        });
-                    }
-                    if let Some(slippage) = order.slippage {
-                        body["slippage"] = json!(slippage);
-                    }
-                    Ok(json!({ "m": body }))
-                }
-            },
-            OrderItem::Modify(modify) => Ok(json!({
-                "mod": {
-                    "oid": modify.order_id.to_base58(),
-                    "c": modify.symbol,
-                    "sz": modify.amount
-                }
-            })),
-            OrderItem::Cancel(cancel) => Ok(json!({
-                "cx": {
-                    "c": cancel.symbol,
-                    "oid": cancel.order_id.to_base58()
-                }
-            })),
-            OrderItem::CancelAll(cancel_all) => Ok(json!({
-                "cxa": {
-                    "c": cancel_all.symbols
-                }
-            })),
-            OrderItem::Stop(stop) => {
-                let mut body = json!({
-                    "c": stop.symbol,
-                    "d": stop.is_buy,
-                    "sz": stop.size,
-                    "tr": stop.trigger_price,
-                    "lim": stop.limit_price,
-                    "i": stop.iso
-                });
-                add_builder_code(&mut body, stop.commission);
-                Ok(json!({ "st": body }))
-            }
-            OrderItem::TakeProfit(tp) => {
-                let mut body = json!({
-                    "c": tp.symbol,
-                    "d": tp.is_buy,
-                    "sz": tp.size,
-                    "tr": tp.trigger_price,
-                    "lim": tp.limit_price,
-                    "i": tp.iso
-                });
-                add_builder_code(&mut body, tp.commission);
-                Ok(json!({ "tp": body }))
-            }
-            OrderItem::RangeOco(rng) => {
-                let mut body = json!({
-                    "c": rng.symbol,
-                    "d": rng.is_buy,
-                    "sz": rng.size,
-                    "pmin": rng.collar_min,
-                    "pmax": rng.collar_max,
-                    "lmin": rng.limit_min,
-                    "lmax": rng.limit_max,
-                    "i": rng.iso
-                });
-                add_builder_code(&mut body, rng.commission);
-                Ok(json!({ "rng": body }))
-            }
-            OrderItem::TriggerBasket(trig) => {
-                let nested: Result<Vec<_>> = trig
-                    .actions
-                    .iter()
-                    .map(|a| self.order_item_to_json(a))
-                    .collect();
-                Ok(json!({
-                    "trig": {
-                        "c": trig.symbol,
-                        "d": trig.is_buy,
-                        "tr": trig.trigger_price,
-                        "actions": nested?
-                    }
-                }))
-            }
-            OrderItem::OnFill(of) => {
-                let trigger = self.order_item_to_json(&of.trigger)?;
-                let actions: Result<Vec<_>> = of
-                    .actions
-                    .iter()
-                    .map(|a| self.order_item_to_json(a))
-                    .collect();
-                Ok(json!({
-                    "of": {
-                        "trigger": trigger,
-                        "actions": actions?
-                    }
-                }))
-            }
-            OrderItem::TrailingStop(trl) => {
-                let mut body = json!({
-                    "c": trl.symbol,
-                    "b": trl.is_buy,
-                    "sz": trl.size,
-                    "trb": trl.trail_bps,
-                    "stb": trl.step_bps,
-                    "lim": trl.limit_price,
-                    "i": trl.iso
-                });
-                add_builder_code(&mut body, trl.commission);
-                Ok(json!({ "trl": body }))
-            }
-        }
-    }
-}
-
-fn add_builder_code(body: &mut serde_json::Value, commission: Option<Commission>) {
-    if let Some(commission) = commission {
-        body["builderCode"] = json!({ "to": commission.to.to_base58(), "fee": commission.fee });
     }
 }
 
@@ -1032,16 +892,19 @@ mod tests {
 
     #[test]
     fn test_sign_modify_uses_compact_sdk_keys() {
-        let keypair = Keypair::generate();
+        let keypair = Keypair::from_secret_key(&[9; 32]).unwrap();
         let mut signer = devnet_signer(keypair);
-        let modify = Modify::new(Hash::random(), "BTC-USD", 0.25);
-        let signed = signer
-            .sign(OrderItem::Modify(modify), Some(1234567890))
-            .unwrap();
+        let modify = Modify::new(Hash::from_bytes([9; 32]), "BTC-USD", 0.25);
+        let signed = signer.sign(OrderItem::Modify(modify), Some(42)).unwrap();
 
+        // SDK V12 Raw signature for this transaction.
+        assert_eq!(
+            signed.signature,
+            "3VqsL6bFWeHgJJnJoAtQHfCxKKph69YFn2EhkQhPYPF5AFVxbZUyfBYSm9nrFDM8PPwa9htobSJ6uL5wKr8Urrvd"
+        );
         let mod_obj = signed.actions[0].get("mod").unwrap();
         assert!(mod_obj.get("c").is_some());
-        assert!(mod_obj.get("sz").is_some());
+        assert_eq!(mod_obj["sz"], json!(0.25));
         assert!(mod_obj.get("symbol").is_none());
         assert!(mod_obj.get("amount").is_none());
     }
@@ -1338,6 +1201,51 @@ mod tests {
         let order = Order::limit("BTC-USD", true, 100000.0, 0.1, TimeInForce::Gtc);
         let signed = signer.sign(order.into(), Some(1234567890)).unwrap();
         assert!(signed.order_id.is_some());
+    }
+
+    #[test]
+    fn test_sign_predicts_isolated_order_ids_from_resolved_lanes() {
+        let mut signer =
+            devnet_signer(Keypair::from_secret_key(&[9; 32]).unwrap()).with_batch_order_ids();
+        let isolated = Order::limit("BTC-USD", true, 25_000.0, 1.25, TimeInForce::Gtc).isolated();
+        let cross: OrderItem =
+            Order::limit("ETH-USD", true, 2_000.0, 0.125, TimeInForce::Gtc).into();
+
+        let unresolved = signer.sign(isolated.clone().into(), Some(42)).unwrap();
+        assert_eq!(unresolved.actions[0]["l"]["i"], true);
+        assert!(unresolved.order_id.is_none());
+
+        // SDK V12 MetaMapper resolves this BTC lane before Action::hash.
+        let lane = Pubkey::from_base58("FfMHtt44Kv3vYGs49MvRz4hJm3SGEe5iac1EK6cUhnkH").unwrap();
+        let expected_iso_id = "9jtAX1pkvB3rpNJrd53NLELXDWBV76QjYhXvvMqCLFiC";
+        let with_parent = signer
+            .sign(
+                isolated.clone().with_iso_account(signer.pubkey()).into(),
+                Some(42),
+            )
+            .unwrap();
+        assert!(with_parent.order_id.is_none());
+        let resolved: OrderItem = isolated.with_iso_account(lane).into();
+        let signed = signer.sign(resolved.clone(), Some(42)).unwrap();
+        assert_eq!(signed.signature, unresolved.signature);
+        assert_eq!(signed.actions, unresolved.actions);
+        assert_eq!(signed.order_id.as_deref(), Some(expected_iso_id));
+        assert_eq!(
+            crate::compute_order_item_id(&resolved, 42, &lane)
+                .unwrap()
+                .to_base58(),
+            expected_iso_id
+        );
+
+        let mixed = signer.sign_group(vec![resolved, cross], Some(42)).unwrap();
+        assert!(mixed.order_id.is_none());
+        assert_eq!(
+            mixed.order_ids,
+            Some(vec![
+                expected_iso_id.into(),
+                "FJHgZUodAdYamDeLBMmDH3sV5UdG3L2WHHCAJG3auyzC".into()
+            ])
+        );
     }
 
     #[test]

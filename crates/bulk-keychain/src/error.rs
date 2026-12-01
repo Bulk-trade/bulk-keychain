@@ -37,6 +37,10 @@ pub enum Error {
     #[error("invalid nonce '{0}'; expected an unsigned 64-bit decimal string")]
     InvalidNonce(String),
 
+    /// The requested nonce range does not fit in a u64.
+    #[error("nonce range exceeds u64")]
+    NonceRangeOverflow,
+
     /// Signing failed
     #[error("signing failed: {0}")]
     SigningFailed(String),

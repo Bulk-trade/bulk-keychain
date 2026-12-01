@@ -1,5 +1,5 @@
 //! Exact SDK clear-sign text for the explicitly supported wallet action subset.
-use crate::{Error, PreparedMessage, Result};
+use crate::{Error, PreparedMessage, Result, TimeInForce};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
@@ -11,8 +11,13 @@ pub(crate) fn canonical_message(prepared: &PreparedMessage) -> Result<String> {
         Some(3) => "devnet",
         _ => return Err(invalid("network domain")),
     };
+    let version_line = if prepared.version == 12 {
+        "Version: 12\n"
+    } else {
+        ""
+    };
     let mut message = format!(
-        "Bulk Exchange Transaction\nNetwork: {network}\nAccount: {}\nNonce: {}\nActions: {}\nSignable-Hash: {}\n",
+        "Bulk Exchange Transaction\nNetwork: {network}\n{version_line}Account: {}\nNonce: {}\nActions: {}\nSignable-Hash: {}\n",
         prepared.account, prepared.nonce, prepared.actions.len(), hex::encode(Sha256::digest(&prepared.message_bytes))
     );
     for (index, action) in prepared.actions.iter().enumerate() {
@@ -115,9 +120,7 @@ fn action_line(action: &Value, depth: usize) -> Result<String> {
         )),
         "l" => {
             let tif = text(body, "tif")?;
-            if !matches!(tif, "GTC" | "IOC" | "ALO") {
-                return Err(invalid("tif"));
-            }
+            tif.parse::<TimeInForce>().map_err(|_| invalid("tif"))?;
             Ok(format!(
                 "Limit {} {} px={} sz={} tif={} ro={} iso={}",
                 text(body, "c")?,

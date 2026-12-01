@@ -1,5 +1,6 @@
 //! Explicit wallet signature modes. Raw preparation and ordinary signing are unchanged.
 
+use crate::prepare::{finalize_with_message, validate_prepared_message};
 use crate::{Error, PreparedMessage, Pubkey, Result, SignatureDomain, SignedTransaction, Signer};
 use serde::{Deserialize, Serialize};
 
@@ -39,7 +40,7 @@ impl std::str::FromStr for WalletSignatureMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WalletPreparedMessage {
-    /// Original trusted raw preparation output. Do not edit action JSON or order IDs.
+    /// The original raw preparation output. Order IDs are outside the signed payload.
     pub prepared: PreparedMessage,
     pub signature_mode: WalletSignatureMode,
     /// Exact bytes to sign, including the envelope for Offchain mode.
@@ -49,13 +50,22 @@ pub struct WalletPreparedMessage {
     pub clear_sign_message: Option<String>,
 }
 
-/// Select a wallet encoding for original trusted raw preparation output.
+/// Select a wallet encoding after checking the raw preparation's V12 bytes.
 /// Offchain rejects action shapes whose canonical text has not been verified.
 pub fn prepare_wallet_message(
     prepared: PreparedMessage,
     signature_mode: WalletSignatureMode,
 ) -> Result<WalletPreparedMessage> {
-    let domain = prepared_domain(&prepared)?;
+    let domain = validate_prepared_message(&prepared)?;
+    encode_wallet_message(prepared, signature_mode, domain)
+}
+
+fn encode_wallet_message(
+    prepared: PreparedMessage,
+    signature_mode: WalletSignatureMode,
+    domain: SignatureDomain,
+) -> Result<WalletPreparedMessage> {
+    let signer = Pubkey::from_base58(&prepared.signer)?;
     let clear_sign_message = if signature_mode == WalletSignatureMode::Offchain {
         Some(crate::clear_sign::canonical_message(&prepared)?)
     } else {
@@ -84,7 +94,7 @@ pub fn prepare_wallet_message(
                 1
             });
             envelope.push(1);
-            envelope.extend_from_slice(Pubkey::from_base58(&prepared.signer)?.as_bytes());
+            envelope.extend_from_slice(signer.as_bytes());
             envelope.extend_from_slice(&length.to_le_bytes());
             envelope.extend_from_slice(payload);
             envelope
@@ -98,14 +108,13 @@ pub fn prepare_wallet_message(
     })
 }
 
-/// Verify the selected signature bytes and finalize the original Bulk payload.
-/// This retains the raw finalizer's trust requirement for action JSON and order IDs.
+/// Verify the canonical payload and selected wallet signature.
 pub fn finalize_wallet_message(
     wallet: WalletPreparedMessage,
     signature: &str,
 ) -> Result<SignedTransaction> {
-    let wallet = validate_wallet_message(wallet)?;
-    crate::prepare::finalize_with_message(wallet.prepared, signature, Some(&wallet.message_bytes))
+    let (wallet, _) = validate_wallet_message(wallet)?;
+    finalize_with_message(wallet.prepared, signature, Some(&wallet.message_bytes))
 }
 
 /// Sign an explicit wallet mode using the configured signer and network.
@@ -113,20 +122,17 @@ pub fn sign_wallet_message(
     signer: &Signer,
     wallet: WalletPreparedMessage,
 ) -> Result<SignedTransaction> {
-    let wallet = validate_wallet_message(wallet)?;
-    if prepared_domain(&wallet.prepared)? != signer.signature_domain()
-        || Pubkey::from_base58(&wallet.prepared.signer)? != signer.pubkey()
-    {
-        return Err(Error::SigningFailed(
-            "prepared wallet signer or network does not match configured signer".into(),
-        ));
-    }
+    let (wallet, domain) = validate_wallet_message(wallet)?;
+    signer.check_prepared_signer(&wallet.prepared, domain)?;
     let signature = signer.sign_bytes(&wallet.message_bytes);
-    crate::prepare::finalize_with_message(wallet.prepared, &signature, Some(&wallet.message_bytes))
+    finalize_with_message(wallet.prepared, &signature, Some(&wallet.message_bytes))
 }
 
-fn validate_wallet_message(wallet: WalletPreparedMessage) -> Result<WalletPreparedMessage> {
-    let rebuilt = prepare_wallet_message(wallet.prepared, wallet.signature_mode)?;
+fn validate_wallet_message(
+    wallet: WalletPreparedMessage,
+) -> Result<(WalletPreparedMessage, SignatureDomain)> {
+    let domain = validate_prepared_message(&wallet.prepared)?;
+    let rebuilt = encode_wallet_message(wallet.prepared, wallet.signature_mode, domain)?;
     if rebuilt.message_bytes != wallet.message_bytes
         || rebuilt.clear_sign_message != wallet.clear_sign_message
     {
@@ -134,35 +140,5 @@ fn validate_wallet_message(wallet: WalletPreparedMessage) -> Result<WalletPrepar
             "wallet message differs from selected encoding of the raw preparation".into(),
         ));
     }
-    Ok(rebuilt)
-}
-
-pub(crate) fn prepared_domain(prepared: &PreparedMessage) -> Result<SignatureDomain> {
-    if prepared.actions.is_empty() {
-        return Err(Error::EmptyOrders);
-    }
-    let suffix = prepared
-        .message_bytes
-        .len()
-        .checked_sub(41)
-        .and_then(|offset| prepared.message_bytes.get(offset..))
-        .ok_or_else(|| {
-            Error::SigningFailed("prepared message is missing its signing suffix".into())
-        })?;
-    if suffix[..8] != prepared.nonce.to_le_bytes()
-        || suffix[8..40] != Pubkey::from_base58(&prepared.account)?.as_bytes()[..]
-    {
-        return Err(Error::SigningFailed(
-            "prepared account or nonce differs from raw signing bytes".into(),
-        ));
-    }
-    Pubkey::from_base58(&prepared.signer)?;
-    match suffix[40] {
-        1 => Ok(SignatureDomain::Mainnet),
-        2 => Ok(SignatureDomain::Testnet),
-        3 => Ok(SignatureDomain::Devnet),
-        _ => Err(Error::SigningFailed(
-            "prepared message has an invalid network domain".into(),
-        )),
-    }
+    Ok((rebuilt, domain))
 }

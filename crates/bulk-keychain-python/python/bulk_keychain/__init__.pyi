@@ -6,7 +6,7 @@ SignatureDomain = Literal["mainnet", "testnet", "devnet"]
 
 class OrderTypeLimit(TypedDict):
     type: Literal["limit"]
-    tif: NotRequired[Literal["GTC", "IOC", "ALO"]]
+    tif: NotRequired[Literal["GTC", "IOC", "ALO", "ALO_SLIDE", "ALO_JOIN"]]
 
 class OrderTypeTrigger(TypedDict):
     type: Literal["trigger", "market"]
@@ -21,6 +21,8 @@ class BuilderCodeInput(TypedDict):
 
 class LiquidatorInstrumentConfig(TypedDict):
     symbol: str
+    execution_mode: NotRequired[Literal["normal", "paused", "dump"]]
+    dump_retry_secs: NotRequired[int]
     max_exposure: NotRequired[float]
     reserve: NotRequired[float]
     rfactor: NotRequired[float]
@@ -30,6 +32,7 @@ class LiquidatorInstrumentConfig(TypedDict):
     max_sweep_bps: NotRequired[float]
     max_adl_notional: NotRequired[float]
     max_adl_percent: NotRequired[float]
+    apply_reserve: NotRequired[bool]
 
 class LiquidatorConfig(TypedDict):
     cross_exposure: NotRequired[float]
@@ -37,6 +40,7 @@ class LiquidatorConfig(TypedDict):
     toxicity: NotRequired[float]
     urgency_size_fraction: NotRequired[float]
     sweep_sds: NotRequired[float]
+    price_to_sweep: NotRequired[bool]
     instruments: NotRequired[list[LiquidatorInstrumentConfig]]
 
 class OrderItem(TypedDict):
@@ -47,6 +51,7 @@ class OrderItem(TypedDict):
     size: float
     reduce_only: NotRequired[bool]
     iso: NotRequired[bool]
+    iso_account: NotRequired[str]
     builder_code: NotRequired[BuilderCodeInput]
     order_type: NotRequired[OrderType]
     client_id: NotRequired[str]
@@ -75,6 +80,7 @@ OraclePriceEntry = tuple[int, str, float]      # (timestamp, asset, price)
 PythOraclePriceEntry = tuple[int, int, int, int]  # (timestamp, feed_index, price, exponent)
 
 class SignedTransaction(TypedDict):
+    version: int
     actions: list[dict[str, Any]]
     nonce: int
     account: str
@@ -383,6 +389,7 @@ def compute_order_id_from_order(
     Supports simplified order objects (`{"type": "order", ...}`) and compact
     API order objects (`{"l": {...}}` / `{"m": {...}}`).
 
+    Pass the resolved isolated lane address as account for an isolated order.
     Returns None for non-order actions.
     """
     ...
@@ -393,6 +400,7 @@ def compute_order_id_from_order(
 
 class PreparedMessage(TypedDict):
     """Message prepared for external wallet signing"""
+    version: NotRequired[int]  # Always returned by prepare functions. Older input dicts may omit it.
     message_bytes: bytes      # Raw bytes to pass to wallet.signMessage()
     message_base58: str       # Base58 encoded message
     message_base64: str       # Base64 encoded message

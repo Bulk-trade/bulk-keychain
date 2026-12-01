@@ -42,6 +42,7 @@ await fetch('https://api.bulk.exchange/api/v1/order', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({
+    version: signed.version,
     actions: JSON.parse(signed.actions),
     nonce: signed.nonce,
     account: signed.account,
@@ -50,6 +51,8 @@ await fetch('https://api.bulk.exchange/api/v1/order', {
   })
 });
 ```
+
+Keep `version` before `actions` when constructing the JSON body. The SDK reads it before decoding the actions.
 
 ## Python
 
@@ -78,6 +81,7 @@ import requests
 requests.post(
     'https://api.bulk.exchange/api/v1/order',
     json={
+        "version": signed["version"],
         "actions": signed["actions"],
         "nonce": signed["nonce"],
         "account": signed["account"],
@@ -167,7 +171,7 @@ API JSON uses `builderCode` on orders and `abc`/`rbc` approval actions. When
 
 ## Pre-computed Order ID
 
-Single-order transactions include an optional pre-computed order ID that matches BULK's network order ID generation. This lets you know the order ID **before** the node responds - useful for optimistic tracking.
+Single orders can include a pre-computed order ID for optimistic tracking. For an isolated order, set `iso: true` and `isoAccount` in Node or WASM, or set `iso: True` and `iso_account` in Python. In Rust, call `order.with_iso_account(lane)`. Supply the resolved isolated lane for that market and parent account. Use the exchange-returned ID when the lane address is unavailable.
 
 Transaction signatures use canonical BULK-SDK bytes:
 
@@ -195,7 +199,7 @@ println!("Order ID: {:?}", signed.order_id);
 
 ### Without Signer/Private Key
 
-You can compute an order ID directly from order fields + nonce + account:
+You can compute an order ID directly from the order fields, nonce, and execution account. Pass the trading account for cross-margin orders and the resolved lane address for isolated orders.
 
 ```rust
 use bulk_keychain::{
@@ -225,6 +229,7 @@ order_id_compact = compute_order_id_from_order(
 ```
 
 For multi-order transactions (`signGroup` / grouped batches), optional `order_ids` are available when batch order ID computation is enabled.
+The list contains the available predictions in action order. The hash uses the original action index.
 
 ### Enable Batch Order IDs (Optional)
 
@@ -255,7 +260,7 @@ println!("Order IDs: {:?}", grouped.order_ids);
 
 Order IDs are derived from canonical BULK-SDK bytes for a single order action:
 
-`order_id = SHA256(seqno_le + bincode(single_action) + account_bytes + nonce_le)` (base58)
+`order_id = SHA256(seqno_le + bincode(single_action) + execution_account_bytes + nonce_le)` (base58)
 
 Notes:
 - `seqno` is the action index inside the transaction (auto-indexed for grouped txs, `0` for single-order txs)
@@ -388,9 +393,10 @@ When your backend/app holds the agent's private key in a `Signer`, you can sign 
 prepared message for a different trading account directly — no external wallet call
 needed. This covers the `account != signer` case where `signer` is the agent.
 
-`signPrepared` (`sign_prepared` in Python) rejects the request if `prepared.signer`
-does not match the signer's pubkey. For lower-level use, `signBytes` / `sign_bytes`
-returns the base58 signature so you can call `finalize*` yourself.
+`signPrepared` (`sign_prepared` in Python) rebuilds the V12 signing bytes from
+the prepared actions, account, nonce, and network before using the key. It checks
+that the prepared signer and network match the configured signer. For lower-level
+use, `signBytes` / `sign_bytes` signs arbitrary bytes and returns a base58 signature.
 
 #### TypeScript (Node.js)
 ```typescript
@@ -450,7 +456,7 @@ signed = agent.sign_prepared(prepared)
   isBuy: true,
   price: 100000,
   size: 0.1,
-  orderType: { type: 'limit', tif: 'GTC' }  // GTC, IOC, or ALO
+  orderType: { type: 'limit', tif: 'GTC' }  // GTC, IOC, ALO, ALO_SLIDE, or ALO_JOIN
 }
 ```
 
@@ -683,15 +689,10 @@ Existing Bulk `prepareOrder` exports raw Bulk message bytes for offchain
 
 ## Finalizing external Bulk signatures
 
-Finalization verifies a 64-byte Ed25519 signature against the named signer and
-prepared message bytes. It also checks that the prepared account and nonce match
-the signed suffix and that the network domain is recognized. Invalid signatures,
-changed account/nonce metadata, empty actions and malformed action JSON raise errors.
-
-Keep `actions` and optional order IDs from the original trusted prepare output.
-Finalization does **not** reconstruct canonical signing bytes from action JSON,
-so it does not prove that changed action JSON describes the signed message.
-Raw `signBytes` remains a low-level arbitrary-message signing API.
+Finalization rebuilds the canonical V12 signing bytes from the prepared actions,
+account, nonce, and network, then verifies the signature against the named signer.
+Malformed or mismatched preparations raise errors. Preserve optional order IDs
+from the original prepare output. Order IDs are outside the signed payload.
 
 Rust migration: `finalize_transaction` and `finalize_transaction_bytes` now return
 `Result<SignedTransaction>`; propagate errors with `?` or handle them explicitly.
@@ -737,5 +738,5 @@ signer and network. In Python use `prepare_wallet_message(raw_prepared, mode)`,
 Python wrapper fields are `prepared`, `signature_mode`, `message_bytes` (bytes), and
 `clear_sign_message`. Node uses an object; WASM uses a class with getters and retains
 its original preparation privately. Wrappers are language-specific, while the
-exact signing bytes match across bindings. Keep original actions and order IDs
-trusted and unchanged, as required by raw preparation/finalization.
+exact signing bytes match across bindings. Wallet preparation and finalization
+also check that the actions match the canonical V12 signing bytes.

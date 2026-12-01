@@ -4,23 +4,25 @@
 //! enabling high-performance transaction signing in browser environments.
 
 use bulk_keychain::{
-    finalize_transaction, prepare_actions, prepare_agent_wallet, prepare_all,
+    finalize_transaction, prepare_action, prepare_actions, prepare_agent_wallet, prepare_all,
     prepare_approve_commission_fee, prepare_create_multisig, prepare_create_sub_account,
     prepare_faucet, prepare_group, prepare_message, prepare_multisig_approve,
     prepare_multisig_cancel, prepare_multisig_execute, prepare_multisig_propose,
     prepare_multisig_reject, prepare_remove_sub_account, prepare_rename_sub_account,
     prepare_revoke_commission_fee, prepare_transfer, prepare_update_liquidator_config,
-    prepare_update_multisig_policy, prepare_user_settings, prepare_withdraw,
-    prepare_withdraw_lock_recover, Action, AgentWallet, Cancel, CancelAll, Commission,
-    CreateMultisig, CreateSubAccount, Faucet, Hash, Keypair, LiquidatorConfig,
-    LiquidatorInstrumentConfig, Modify, MultisigApprove, MultisigCancel, MultisigExecute,
-    MultisigPropose, MultisigReject, NonceManager, NonceStrategy, OnFill, OraclePrice, Order,
-    OrderItem, OrderType, PreparedMessage, Pubkey, PythOraclePrice, RangeOco, RenameSubAccount,
-    SignatureDomain, Signer, Stop, TakeProfit, TimeInForce, TrailingStop, Transfer, TransferKind,
-    TriggerBasket, UpdateMultisigPolicy, UserSettings, WhitelistFaucet, Withdraw,
-    WithdrawLockRecover,
+    prepare_user_settings, prepare_withdraw, prepare_withdraw_lock_recover, Action, AgentWallet,
+    Cancel, CancelAll, Commission, CreateMultisig, CreateSubAccount, Faucet, Hash, Keypair,
+    LiquidatorConfig, LiquidatorExecutionMode, LiquidatorInstrumentConfig, Modify, MultisigApprove,
+    MultisigCancel, MultisigExecute, MultisigPolicyPatch, MultisigPropose, MultisigReject,
+    NonceManager, NonceStrategy, OnFill, OraclePrice, Order, OrderItem, OrderType, PreparedMessage,
+    Pubkey, PythOraclePrice, RangeOco, RenameSubAccount, SignatureDomain, Signer, Stop, TakeProfit,
+    TimeInForce, TrailingStop, Transfer, TransferKind, TriggerBasket, UserSettings,
+    WhitelistFaucet, Withdraw, WithdrawLockRecover,
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{self, MapAccess, SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 use serde_json::Value as JsonValue;
 use wasm_bindgen::prelude::*;
 
@@ -250,22 +252,9 @@ impl WasmSigner {
     /// account and prepared.signer is this signer's pubkey.
     #[wasm_bindgen(js_name = signPrepared)]
     pub fn sign_prepared(&self, prepared: &WasmPreparedMessage) -> Result<JsValue, JsError> {
-        let signer = self.pubkey();
-        if prepared.inner.signer != signer {
-            return Err(JsError::new(&format!(
-                "Prepared message signer {} does not match signer pubkey {}",
-                prepared.inner.signer, signer
-            )));
-        }
-
-        if prepared.inner.message_bytes.last().copied() != Some(self.inner.signature_domain() as u8)
-        {
-            return Err(JsError::new(
-                "Prepared message network domain does not match signer",
-            ));
-        }
-        let signature = self.inner.sign_bytes(&prepared.inner.message_bytes);
-        let signed = finalize_transaction(prepared.inner.clone(), &signature)
+        let signed = self
+            .inner
+            .sign_prepared(prepared.inner.clone())
             .map_err(|error| JsError::new(&error.to_string()))?;
         to_js_value(&signed).map_err(|e| JsError::new(&e.to_string()))
     }
@@ -621,20 +610,31 @@ impl WasmSigner {
     }
 
     /// Sign a multisig proposal
+    ///
+    /// The optional fourth argument overrides the proposal lifetime in seconds.
     #[wasm_bindgen(js_name = signMultisigPropose)]
     pub fn sign_multisig_propose(
         &mut self,
         multisig: &str,
         actions: JsValue,
         nonce: Option<String>,
+        proposal_lifetime_secs: Option<f64>,
     ) -> Result<JsValue, JsError> {
         let multisig = Pubkey::from_base58(multisig).map_err(|e| JsError::new(&e.to_string()))?;
         let actions = parse_action_values(actions)?;
         let nonce_val = parse_optional_nonce(nonce)?;
 
+        let proposal_lifetime_secs = optional_u32(proposal_lifetime_secs, "proposalLifetimeSecs")?;
         let signed = self
             .inner
-            .sign_multisig_propose(MultisigPropose::new(multisig, actions), nonce_val)
+            .sign_multisig_propose(
+                MultisigPropose {
+                    multisig,
+                    actions,
+                    proposal_lifetime_secs,
+                },
+                nonce_val,
+            )
             .map_err(|e| JsError::new(&e.to_string()))?;
 
         to_js_value(&signed).map_err(|e| JsError::new(&e.to_string()))
@@ -645,7 +645,7 @@ impl WasmSigner {
     pub fn sign_multisig_approve(
         &mut self,
         multisig: &str,
-        proposal_id: f64,
+        #[wasm_bindgen(unchecked_param_type = "number")] proposal_id: JsValue,
         nonce: Option<String>,
     ) -> Result<JsValue, JsError> {
         let multisig = Pubkey::from_base58(multisig).map_err(|e| JsError::new(&e.to_string()))?;
@@ -654,7 +654,7 @@ impl WasmSigner {
         let signed = self
             .inner
             .sign_multisig_approve(
-                MultisigApprove::new(multisig, proposal_id as u64),
+                MultisigApprove::new(multisig, parse_proposal_id(proposal_id.as_f64())?),
                 nonce_val,
             )
             .map_err(|e| JsError::new(&e.to_string()))?;
@@ -667,7 +667,7 @@ impl WasmSigner {
     pub fn sign_multisig_reject(
         &mut self,
         multisig: &str,
-        proposal_id: f64,
+        #[wasm_bindgen(unchecked_param_type = "number")] proposal_id: JsValue,
         nonce: Option<String>,
     ) -> Result<JsValue, JsError> {
         let multisig = Pubkey::from_base58(multisig).map_err(|e| JsError::new(&e.to_string()))?;
@@ -675,7 +675,10 @@ impl WasmSigner {
 
         let signed = self
             .inner
-            .sign_multisig_reject(MultisigReject::new(multisig, proposal_id as u64), nonce_val)
+            .sign_multisig_reject(
+                MultisigReject::new(multisig, parse_proposal_id(proposal_id.as_f64())?),
+                nonce_val,
+            )
             .map_err(|e| JsError::new(&e.to_string()))?;
 
         to_js_value(&signed).map_err(|e| JsError::new(&e.to_string()))
@@ -686,7 +689,7 @@ impl WasmSigner {
     pub fn sign_multisig_cancel(
         &mut self,
         multisig: &str,
-        proposal_id: f64,
+        #[wasm_bindgen(unchecked_param_type = "number")] proposal_id: JsValue,
         nonce: Option<String>,
     ) -> Result<JsValue, JsError> {
         let multisig = Pubkey::from_base58(multisig).map_err(|e| JsError::new(&e.to_string()))?;
@@ -694,7 +697,10 @@ impl WasmSigner {
 
         let signed = self
             .inner
-            .sign_multisig_cancel(MultisigCancel::new(multisig, proposal_id as u64), nonce_val)
+            .sign_multisig_cancel(
+                MultisigCancel::new(multisig, parse_proposal_id(proposal_id.as_f64())?),
+                nonce_val,
+            )
             .map_err(|e| JsError::new(&e.to_string()))?;
 
         to_js_value(&signed).map_err(|e| JsError::new(&e.to_string()))
@@ -705,7 +711,7 @@ impl WasmSigner {
     pub fn sign_multisig_execute(
         &mut self,
         multisig: &str,
-        proposal_id: f64,
+        #[wasm_bindgen(unchecked_param_type = "number")] proposal_id: JsValue,
         nonce: Option<String>,
     ) -> Result<JsValue, JsError> {
         let multisig = Pubkey::from_base58(multisig).map_err(|e| JsError::new(&e.to_string()))?;
@@ -714,7 +720,7 @@ impl WasmSigner {
         let signed = self
             .inner
             .sign_multisig_execute(
-                MultisigExecute::new(multisig, proposal_id as u64),
+                MultisigExecute::new(multisig, parse_proposal_id(proposal_id.as_f64())?),
                 nonce_val,
             )
             .map_err(|e| JsError::new(&e.to_string()))?;
@@ -729,8 +735,8 @@ impl WasmSigner {
         multisig: &str,
         signers: JsValue,
         threshold: u32,
-        time_lock_secs: Option<u32>,
-        proposal_lifetime_secs: Option<u32>,
+        time_lock_secs: Option<f64>,
+        proposal_lifetime_secs: Option<f64>,
         nonce: Option<String>,
     ) -> Result<JsValue, JsError> {
         let multisig = Pubkey::from_base58(multisig).map_err(|e| JsError::new(&e.to_string()))?;
@@ -744,13 +750,16 @@ impl WasmSigner {
 
         let signed = self
             .inner
-            .sign_update_multisig_policy(
-                UpdateMultisigPolicy {
+            .sign_multisig_policy_patch(
+                MultisigPolicyPatch {
                     multisig,
-                    signers,
-                    threshold,
-                    time_lock_secs: time_lock_secs.unwrap_or(0),
-                    proposal_lifetime_secs: proposal_lifetime_secs.unwrap_or(7 * 24 * 3600),
+                    signers: Some(signers),
+                    threshold: Some(threshold),
+                    time_lock_secs: optional_u32(time_lock_secs, "timeLockSecs")?,
+                    proposal_lifetime_secs: optional_u32(
+                        proposal_lifetime_secs,
+                        "proposalLifetimeSecs",
+                    )?,
                 },
                 nonce_val,
             )
@@ -887,6 +896,7 @@ struct OrderInput {
     size: Option<f64>,
     reduce_only: Option<bool>,
     iso: Option<bool>,
+    iso_account: Option<String>,
     builder_code: Option<BuilderCodeInput>,
     slippage: Option<f64>,
     sl_slippage: Option<f64>,
@@ -949,6 +959,10 @@ struct UserSettingsInput {
 #[derive(Debug, Deserialize)]
 struct LiquidatorInstrumentInput {
     symbol: String,
+    #[serde(default, alias = "executionMode")]
+    execution_mode: LiquidatorExecutionMode,
+    #[serde(default, alias = "dumpRetrySecs")]
+    dump_retry_secs: Option<u64>,
     #[serde(default, alias = "maxExposure")]
     max_exposure: f64,
     #[serde(default)]
@@ -967,6 +981,8 @@ struct LiquidatorInstrumentInput {
     max_adl_notional: f64,
     #[serde(default, alias = "maxAdlPercent")]
     max_adl_percent: f64,
+    #[serde(default, alias = "applyReserve")]
+    apply_reserve: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -981,6 +997,8 @@ struct LiquidatorConfigInput {
     urgency_size_fraction: f64,
     #[serde(default, alias = "sweepSds")]
     sweep_sds: f64,
+    #[serde(default, alias = "priceToSweep")]
+    price_to_sweep: bool,
     #[serde(default)]
     instruments: Vec<LiquidatorInstrumentInput>,
 }
@@ -993,11 +1011,16 @@ impl From<LiquidatorConfigInput> for LiquidatorConfig {
             toxicity: input.toxicity,
             urgency_size_fraction: input.urgency_size_fraction,
             sweep_sds: input.sweep_sds,
+            price_to_sweep: input.price_to_sweep,
             instruments: input
                 .instruments
                 .into_iter()
                 .map(|i| LiquidatorInstrumentConfig {
                     symbol: i.symbol,
+                    execution_mode: i.execution_mode,
+                    dump_retry_secs: i
+                        .dump_retry_secs
+                        .unwrap_or(LiquidatorInstrumentConfig::DEFAULT_DUMP_RETRY_SECS),
                     max_exposure: i.max_exposure,
                     reserve: i.reserve,
                     rfactor: i.rfactor,
@@ -1007,6 +1030,7 @@ impl From<LiquidatorConfigInput> for LiquidatorConfig {
                     max_sweep_bps: i.max_sweep_bps,
                     max_adl_notional: i.max_adl_notional,
                     max_adl_percent: i.max_adl_percent,
+                    apply_reserve: i.apply_reserve,
                 })
                 .collect(),
         }
@@ -1033,7 +1057,27 @@ struct PythOraclePriceInput {
 impl TryFrom<OrderInput> for OrderItem {
     type Error = String;
 
-    fn try_from(input: OrderInput) -> Result<Self, Self::Error> {
+    fn try_from(mut input: OrderInput) -> Result<Self, Self::Error> {
+        if let Some(on_fill) = input.on_fill.take() {
+            if on_fill.actions.is_empty() {
+                return Err("onFill requires at least one consequent action".into());
+            }
+            let trigger = Box::new(input.try_into()?);
+            let actions = on_fill
+                .actions
+                .into_iter()
+                .map(|action| {
+                    if action.on_fill.is_some()
+                        || matches!(action.item_type.as_str(), "onFill" | "of")
+                    {
+                        return Err("nested onFill is not supported".into());
+                    }
+                    action.try_into()
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            return Ok(OrderItem::OnFill(OnFill { trigger, actions }));
+        }
+
         match input.item_type.as_str() {
             "order" => {
                 let symbol = input.symbol.ok_or("order.symbol is required")?;
@@ -1047,12 +1091,10 @@ impl TryFrom<OrderInput> for OrderItem {
                     Some(ot) => match ot.type_name.as_str() {
                         "limit" => {
                             let tif_str = ot.tif.as_deref().unwrap_or("GTC");
-                            let tif = match tif_str.to_uppercase().as_str() {
-                                "GTC" => TimeInForce::Gtc,
-                                "IOC" => TimeInForce::Ioc,
-                                "ALO" => TimeInForce::Alo,
-                                _ => return Err(format!("Invalid tif: {}", tif_str)),
-                            };
+                            let tif = tif_str
+                                .to_ascii_uppercase()
+                                .parse()
+                                .map_err(|_| format!("Invalid tif: {tif_str}"))?;
                             OrderType::limit(tif)
                         }
                         "trigger" | "market" => OrderType::Trigger {
@@ -1077,6 +1119,12 @@ impl TryFrom<OrderInput> for OrderItem {
                     size,
                     reduce_only,
                     iso,
+                    iso_account: input
+                        .iso_account
+                        .as_deref()
+                        .map(Pubkey::from_base58)
+                        .transpose()
+                        .map_err(|e| format!("Invalid isoAccount: {e}"))?,
                     order_type,
                     client_id: None,
                     commission: parse_builder_code(input.builder_code)?,
@@ -1113,7 +1161,7 @@ impl TryFrom<OrderInput> for OrderItem {
                 let is_buy = input.is_buy.ok_or("stop.isBuy is required")?;
                 let size = input.size.ok_or("stop.size is required")?;
                 let trigger_price = input.trigger_price.ok_or("stop.triggerPrice is required")?;
-                let limit_price = input.limit_price.unwrap_or(f64::NAN);
+                let limit_price = finite_limit(input.limit_price)?.unwrap_or(f64::NAN);
                 Ok(OrderItem::Stop(Stop {
                     symbol,
                     is_buy,
@@ -1132,7 +1180,7 @@ impl TryFrom<OrderInput> for OrderItem {
                 let trigger_price = input
                     .trigger_price
                     .ok_or("takeProfit.triggerPrice is required")?;
-                let limit_price = input.limit_price.unwrap_or(f64::NAN);
+                let limit_price = finite_limit(input.limit_price)?.unwrap_or(f64::NAN);
                 Ok(OrderItem::TakeProfit(TakeProfit {
                     symbol,
                     is_buy,
@@ -1150,8 +1198,8 @@ impl TryFrom<OrderInput> for OrderItem {
                 let size = input.size.ok_or("range.size is required")?;
                 let collar_min = input.pmin.ok_or("range.pmin is required")?;
                 let collar_max = input.pmax.ok_or("range.pmax is required")?;
-                let limit_min = input.lmin.unwrap_or(f64::NAN);
-                let limit_max = input.lmax.unwrap_or(f64::NAN);
+                let limit_min = finite_limit(input.lmin)?.unwrap_or(f64::NAN);
+                let limit_max = finite_limit(input.lmax)?.unwrap_or(f64::NAN);
                 Ok(OrderItem::RangeOco(RangeOco {
                     symbol,
                     is_buy,
@@ -1205,7 +1253,7 @@ impl TryFrom<OrderInput> for OrderItem {
                 let size = input.size.ok_or("trl.size is required")?;
                 let trail_bps = input.trail_bps.ok_or("trl.trailBps is required")?;
                 let step_bps = input.step_bps.ok_or("trl.stepBps is required")?;
-                let limit_price = input.limit_price;
+                let limit_price = finite_limit(input.limit_price)?;
                 Ok(OrderItem::TrailingStop(TrailingStop {
                     symbol,
                     is_buy,
@@ -1270,6 +1318,35 @@ fn json_f64(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Result<f64, 
         .ok_or_else(|| js_err(format!("{key} is required")))
 }
 
+fn json_order_f64(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Result<f64, JsError> {
+    json_optional_order_f64(obj, key)?.ok_or_else(|| js_err(format!("{key} is required")))
+}
+
+fn json_optional_order_f64(
+    obj: &serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Result<Option<f64>, JsError> {
+    let Some(value) = obj.get(key).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let number = value
+        .as_f64()
+        .or_else(|| value.as_str()?.parse::<f64>().ok());
+    // SDK order decimals use eight fixed-point places, with zero and u64::MAX
+    // reserved. Reject malformed optional values before building the action.
+    number
+        .filter(|number| {
+            let units = (number * 1e8).round();
+            units >= 1.0 && units < u64::MAX as f64
+        })
+        .map(Some)
+        .ok_or_else(|| {
+            js_err(format!(
+                "{key} must be a positive decimal in fixed-point range"
+            ))
+        })
+}
+
 fn json_u32(
     obj: &serde_json::Map<String, JsonValue>,
     key: &str,
@@ -1279,6 +1356,17 @@ fn json_u32(
         Some(v) => u32::try_from(v).map_err(|_| js_err(format!("{key} out of range"))),
         None => default.ok_or_else(|| js_err(format!("{key} is required"))),
     }
+}
+
+fn optional_u32(value: Option<f64>, key: &str) -> Result<Option<u32>, JsError> {
+    value
+        .map(|value| {
+            if !(0.0..=f64::from(u32::MAX)).contains(&value) || value.fract() != 0.0 {
+                return Err(js_err(format!("{key} must be an unsigned 32-bit integer")));
+            }
+            Ok(value as u32)
+        })
+        .transpose()
 }
 
 fn json_u64(
@@ -1297,6 +1385,23 @@ fn f64_to_u64(value: f64, key: &str) -> Result<u64, JsError> {
         return Err(js_err(format!("{key} must be a non-negative integer u64")));
     }
     Ok(value as u64)
+}
+
+fn parse_proposal_id(value: Option<f64>) -> Result<u64, JsError> {
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    value
+        .filter(|value| (0.0..=MAX_SAFE_INTEGER).contains(value) && value.fract() == 0.0)
+        .map(|value| value as u64)
+        .ok_or_else(|| js_err("proposal ID must be a non-negative safe JavaScript integer"))
+}
+
+fn json_proposal_id(payload: &serde_json::Map<String, JsonValue>) -> Result<u64, JsError> {
+    parse_proposal_id(
+        payload
+            .get("p")
+            .or_else(|| payload.get("proposalId"))
+            .and_then(JsonValue::as_f64),
+    )
 }
 
 fn json_pubkey(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Result<Pubkey, JsError> {
@@ -1335,19 +1440,22 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
     match tag.as_str() {
         "l" => {
             let p = json_obj(payload, "l")?;
-            let tif = match json_str(p, "tif")?.to_uppercase().as_str() {
-                "GTC" => TimeInForce::Gtc,
-                "IOC" => TimeInForce::Ioc,
-                "ALO" => TimeInForce::Alo,
-                other => return Err(js_err(format!("invalid tif: {other}"))),
-            };
+            let tif = json_str(p, "tif")?
+                .to_ascii_uppercase()
+                .parse::<TimeInForce>()
+                .map_err(|error| js_err(error.to_string()))?;
             Ok(OrderItem::Order(Order {
                 symbol: json_str(p, "c")?.to_string(),
                 is_buy: json_bool(p, "b", false)?,
-                price: json_f64(p, "px")?,
-                size: json_f64(p, "sz")?,
+                price: json_order_f64(p, "px")?,
+                size: json_order_f64(p, "sz")?,
                 reduce_only: json_bool(p, "r", false)?,
                 iso: json_bool(p, "i", false)?,
+                iso_account: p
+                    .get("isoAccount")
+                    .filter(|value| !value.is_null())
+                    .map(|_| json_pubkey(p, "isoAccount"))
+                    .transpose()?,
                 order_type: OrderType::limit(tif),
                 client_id: p
                     .get("cloid")
@@ -1355,7 +1463,7 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
                     .map(Hash::from_base58)
                     .transpose()
                     .map_err(|e| js_err(e.to_string()))?,
-                commission: None,
+                commission: json_builder_code(p)?,
                 slippage: None,
             }))
         }
@@ -1365,16 +1473,18 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
                 symbol: json_str(p, "c")?.to_string(),
                 is_buy: json_bool(p, "b", false)?,
                 price: 0.0,
-                size: json_f64(p, "sz")?,
+                size: json_order_f64(p, "sz")?,
                 reduce_only: json_bool(p, "r", false)?,
                 iso: json_bool(p, "i", false)?,
+                iso_account: p
+                    .get("isoAccount")
+                    .filter(|value| !value.is_null())
+                    .map(|_| json_pubkey(p, "isoAccount"))
+                    .transpose()?,
                 order_type: OrderType::market(),
                 client_id: None,
-                commission: None,
-                slippage: p
-                    .contains_key("slippage")
-                    .then(|| json_f64(p, "slippage"))
-                    .transpose()?,
+                commission: json_builder_code(p)?,
+                slippage: json_optional_order_f64(p, "slippage")?,
             }))
         }
         "cx" => {
@@ -1389,7 +1499,7 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
             Ok(OrderItem::Modify(Modify::new(
                 json_hash(p, "oid")?,
                 json_str(p, "c")?.to_string(),
-                json_f64(p, "sz")?,
+                json_order_f64(p, "sz")?,
             )))
         }
         "cxa" => {
@@ -1412,15 +1522,12 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
             Ok(OrderItem::Stop(Stop {
                 symbol: json_str(p, "c")?.to_string(),
                 is_buy: json_bool(p, "d", false)?,
-                size: json_f64(p, "sz")?,
-                trigger_price: json_f64(p, "tr")?,
-                limit_price: p.get("lim").and_then(JsonValue::as_f64).unwrap_or(f64::NAN),
+                size: json_order_f64(p, "sz")?,
+                trigger_price: json_order_f64(p, "tr")?,
+                limit_price: json_optional_order_f64(p, "lim")?.unwrap_or(f64::NAN),
                 iso: json_bool(p, "i", false)?,
                 commission: json_builder_code(p)?,
-                slippage: p
-                    .contains_key("slippage")
-                    .then(|| json_f64(p, "slippage"))
-                    .transpose()?,
+                slippage: json_optional_order_f64(p, "slippage")?,
             }))
         }
         "tp" => {
@@ -1428,15 +1535,12 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
             Ok(OrderItem::TakeProfit(TakeProfit {
                 symbol: json_str(p, "c")?.to_string(),
                 is_buy: json_bool(p, "d", false)?,
-                size: json_f64(p, "sz")?,
-                trigger_price: json_f64(p, "tr")?,
-                limit_price: p.get("lim").and_then(JsonValue::as_f64).unwrap_or(f64::NAN),
+                size: json_order_f64(p, "sz")?,
+                trigger_price: json_order_f64(p, "tr")?,
+                limit_price: json_optional_order_f64(p, "lim")?.unwrap_or(f64::NAN),
                 iso: json_bool(p, "i", false)?,
                 commission: json_builder_code(p)?,
-                slippage: p
-                    .contains_key("slippage")
-                    .then(|| json_f64(p, "slippage"))
-                    .transpose()?,
+                slippage: json_optional_order_f64(p, "slippage")?,
             }))
         }
         "rng" => {
@@ -1444,27 +1548,15 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
             Ok(OrderItem::RangeOco(RangeOco {
                 symbol: json_str(p, "c")?.to_string(),
                 is_buy: json_bool(p, "d", false)?,
-                size: json_f64(p, "sz")?,
-                collar_min: json_f64(p, "pmin")?,
-                collar_max: json_f64(p, "pmax")?,
-                limit_min: p
-                    .get("lmin")
-                    .and_then(JsonValue::as_f64)
-                    .unwrap_or(f64::NAN),
-                limit_max: p
-                    .get("lmax")
-                    .and_then(JsonValue::as_f64)
-                    .unwrap_or(f64::NAN),
+                size: json_order_f64(p, "sz")?,
+                collar_min: json_order_f64(p, "pmin")?,
+                collar_max: json_order_f64(p, "pmax")?,
+                limit_min: json_optional_order_f64(p, "lmin")?.unwrap_or(f64::NAN),
+                limit_max: json_optional_order_f64(p, "lmax")?.unwrap_or(f64::NAN),
                 iso: json_bool(p, "i", false)?,
                 commission: json_builder_code(p)?,
-                sl_slippage: p
-                    .contains_key("slSlippage")
-                    .then(|| json_f64(p, "slSlippage"))
-                    .transpose()?,
-                tp_slippage: p
-                    .contains_key("tpSlippage")
-                    .then(|| json_f64(p, "tpSlippage"))
-                    .transpose()?,
+                sl_slippage: json_optional_order_f64(p, "slSlippage")?,
+                tp_slippage: json_optional_order_f64(p, "tpSlippage")?,
             }))
         }
         "trig" => {
@@ -1481,7 +1573,7 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
             Ok(OrderItem::TriggerBasket(TriggerBasket {
                 symbol: json_str(p, "c")?.to_string(),
                 is_buy: json_bool(p, "d", false)?,
-                trigger_price: json_f64(p, "tr")?,
+                trigger_price: json_order_f64(p, "tr")?,
                 actions: nested,
             }))
         }
@@ -1510,16 +1602,13 @@ fn parse_order_item_value(value: JsonValue) -> Result<OrderItem, JsError> {
             Ok(OrderItem::TrailingStop(TrailingStop {
                 symbol: json_str(p, "c")?.to_string(),
                 is_buy: json_bool(p, "b", false)?,
-                size: json_f64(p, "sz")?,
+                size: json_order_f64(p, "sz")?,
                 trail_bps: json_u32(p, "trb", None)?,
                 step_bps: json_u32(p, "stb", None)?,
-                limit_price: p.get("lim").and_then(JsonValue::as_f64),
+                limit_price: json_optional_order_f64(p, "lim")?,
                 iso: json_bool(p, "i", false)?,
                 commission: json_builder_code(p)?,
-                slippage: p
-                    .contains_key("slippage")
-                    .then(|| json_f64(p, "slippage"))
-                    .transpose()?,
+                slippage: json_optional_order_f64(p, "slippage")?,
             }))
         }
         _ => parse_order_input_value(value)?.try_into().map_err(js_err),
@@ -1732,67 +1821,133 @@ fn parse_action_value(value: JsonValue) -> Result<Action, JsError> {
                 .cloned()
                 .map(parse_action_value)
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(Action::MultisigPropose(MultisigPropose::new(
-                multisig, actions,
-            )))
+            let proposal_lifetime_secs = p
+                .get("l")
+                .or_else(|| p.get("proposalLifetimeSecs"))
+                .cloned()
+                .map(serde_json::from_value::<Option<u32>>)
+                .transpose()
+                .map_err(|error| js_err(format!("invalid proposal lifetime: {error}")))?
+                .flatten();
+            Ok(Action::MultisigPropose(MultisigPropose {
+                multisig,
+                actions,
+                proposal_lifetime_secs,
+            }))
         }
         "msa" | "multisigApprove" => {
             let p = json_obj(payload, tag)?;
             Ok(Action::MultisigApprove(MultisigApprove::new(
                 json_pubkey(p, "m").or_else(|_| json_pubkey(p, "multisig"))?,
-                json_u64(p, "p", p.get("proposalId").and_then(JsonValue::as_u64))?,
+                json_proposal_id(p)?,
             )))
         }
         "msr" | "multisigReject" => {
             let p = json_obj(payload, tag)?;
             Ok(Action::MultisigReject(MultisigReject::new(
                 json_pubkey(p, "m").or_else(|_| json_pubkey(p, "multisig"))?,
-                json_u64(p, "p", p.get("proposalId").and_then(JsonValue::as_u64))?,
+                json_proposal_id(p)?,
             )))
         }
         "msc" | "multisigCancel" => {
             let p = json_obj(payload, tag)?;
             Ok(Action::MultisigCancel(MultisigCancel::new(
                 json_pubkey(p, "m").or_else(|_| json_pubkey(p, "multisig"))?,
-                json_u64(p, "p", p.get("proposalId").and_then(JsonValue::as_u64))?,
+                json_proposal_id(p)?,
             )))
         }
         "mse" | "multisigExecute" => {
             let p = json_obj(payload, tag)?;
             Ok(Action::MultisigExecute(MultisigExecute::new(
                 json_pubkey(p, "m").or_else(|_| json_pubkey(p, "multisig"))?,
-                json_u64(p, "p", p.get("proposalId").and_then(JsonValue::as_u64))?,
+                json_proposal_id(p)?,
             )))
         }
         "msu" | "updateMultisigPolicy" => {
-            let p = json_obj(payload, tag)?;
-            let signers = p
-                .get("signers")
-                .and_then(JsonValue::as_array)
-                .ok_or_else(|| js_err("signers is required"))?
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .ok_or_else(|| js_err("signer must be a string"))
-                        .and_then(|s| Pubkey::from_base58(s).map_err(|e| js_err(e.to_string())))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Action::UpdateMultisigPolicy(UpdateMultisigPolicy {
-                multisig: json_pubkey(p, "m").or_else(|_| json_pubkey(p, "multisig"))?,
-                signers,
-                threshold: json_u32(p, "threshold", None)?,
-                time_lock_secs: json_u32(p, "timeLockSecs", Some(0))?,
-                proposal_lifetime_secs: json_u32(p, "proposalLifetimeSecs", Some(7 * 24 * 3600))?,
-            }))
+            let policy = JsonValue::Object(json_obj(payload, tag)?.clone());
+            serde_json::from_value(policy)
+                .map(Action::MultisigPolicyPatch)
+                .map_err(|error| js_err(format!("invalid multisig policy update: {error}")))
         }
         _ => Err(js_err(format!("unsupported action type: {tag}"))),
     }
 }
 
+fn finite_limit(price: Option<f64>) -> Result<Option<f64>, String> {
+    if price.is_some_and(|price| !price.is_finite()) {
+        return Err("limit price must be finite".into());
+    }
+    Ok(price)
+}
+
+// serde_json::Value normally converts non-finite JavaScript numbers to null.
+// Reject them during conversion so optional prices cannot disappear.
+struct FiniteJson(JsonValue);
+
+impl<'de> Deserialize<'de> for FiniteJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FiniteJsonVisitor;
+
+        impl<'de> Visitor<'de> for FiniteJsonVisitor {
+            type Value = FiniteJson;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("JSON with finite numbers")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(FiniteJson(value.into()))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(FiniteJson(value.into()))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(FiniteJson(value.into()))
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(value)
+                    .map(|number| FiniteJson(number.into()))
+                    .ok_or_else(|| E::custom("action numbers must be finite"))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(FiniteJson(value.into()))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FiniteJson(JsonValue::Null))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(FiniteJson(value)) = seq.next_element()? {
+                    values.push(value);
+                }
+                Ok(FiniteJson(JsonValue::Array(values)))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some((key, FiniteJson(value))) = map.next_entry()? {
+                    values.insert(key, value);
+                }
+                Ok(FiniteJson(JsonValue::Object(values)))
+            }
+        }
+
+        deserializer.deserialize_any(FiniteJsonVisitor)
+    }
+}
+
 fn parse_action_values(value: JsValue) -> Result<Vec<Action>, JsError> {
-    let raw: Vec<JsonValue> =
+    let raw: Vec<FiniteJson> =
         serde_wasm_bindgen::from_value(value).map_err(|e| js_err(e.to_string()))?;
-    raw.into_iter().map(parse_action_value).collect()
+    raw.into_iter()
+        .map(|FiniteJson(value)| parse_action_value(value))
+        .collect()
 }
 
 // ============================================================================
@@ -1972,44 +2127,15 @@ pub fn wasm_prepare_order(
         .map_err(|e| JsError::new(&e.to_string()))?;
     let nonce = parse_optional_nonce(opts.nonce)?;
 
-    // If onFill is present, wrap the parent inline as the OnFill trigger.
-    let on_fill_input = order_input.on_fill;
-    let order_input_no_fill = OrderInput {
-        on_fill: None,
-        ..order_input
-    };
-
-    let prepared = if let Some(of) = on_fill_input {
-        let parent: OrderItem = order_input_no_fill
-            .try_into()
-            .map_err(|e: String| JsError::new(&e))?;
-        let consequents: Result<Vec<OrderItem>, String> =
-            of.actions.into_iter().map(|a| a.try_into()).collect();
-        let of_item = OrderItem::OnFill(OnFill {
-            trigger: Box::new(parent),
-            actions: consequents.map_err(|e| JsError::new(&e))?,
-        });
-        prepare_message(
-            of_item,
-            opts.signature_domain,
-            &account,
-            signer.as_ref(),
-            nonce,
-        )
-        .map_err(|e| JsError::new(&e.to_string()))?
-    } else {
-        let order_item: OrderItem = order_input_no_fill
-            .try_into()
-            .map_err(|e: String| JsError::new(&e))?;
-        prepare_message(
-            order_item,
-            opts.signature_domain,
-            &account,
-            signer.as_ref(),
-            nonce,
-        )
-        .map_err(|e| JsError::new(&e.to_string()))?
-    };
+    let order_item = order_input.try_into().map_err(js_err)?;
+    let prepared = prepare_message(
+        order_item,
+        opts.signature_domain,
+        &account,
+        signer.as_ref(),
+        nonce,
+    )
+    .map_err(|e| JsError::new(&e.to_string()))?;
 
     Ok(WasmPreparedMessage { inner: prepared })
 }
@@ -2677,14 +2803,25 @@ pub fn wasm_prepare_create_multisig(
 }
 
 /// Prepare a multisig proposal for external signing
+///
+/// Set `options.proposalLifetimeSecs` to override the policy's default lifetime.
 #[wasm_bindgen(js_name = prepareMultisigPropose)]
 pub fn wasm_prepare_multisig_propose(
     multisig: &str,
     actions: JsValue,
     options: JsValue,
 ) -> Result<WasmPreparedMessage, JsError> {
-    let opts: PrepareOptions =
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ProposalOptions {
+        #[serde(flatten)]
+        prepare: PrepareOptions,
+        proposal_lifetime_secs: Option<u32>,
+    }
+
+    let proposal_options: ProposalOptions =
         serde_wasm_bindgen::from_value(options).map_err(|e| JsError::new(&e.to_string()))?;
+    let opts = proposal_options.prepare;
 
     let multisig = Pubkey::from_base58(multisig).map_err(|e| JsError::new(&e.to_string()))?;
     let actions = parse_action_values(actions)?;
@@ -2697,7 +2834,11 @@ pub fn wasm_prepare_multisig_propose(
     let nonce = parse_optional_nonce(opts.nonce)?;
 
     let prepared = prepare_multisig_propose(
-        MultisigPropose::new(multisig, actions),
+        MultisigPropose {
+            multisig,
+            actions,
+            proposal_lifetime_secs: proposal_options.proposal_lifetime_secs,
+        },
         opts.signature_domain,
         &account,
         signer.as_ref(),
@@ -2712,7 +2853,7 @@ pub fn wasm_prepare_multisig_propose(
 #[wasm_bindgen(js_name = prepareMultisigApprove)]
 pub fn wasm_prepare_multisig_approve(
     multisig: &str,
-    proposal_id: f64,
+    #[wasm_bindgen(unchecked_param_type = "number")] proposal_id: JsValue,
     options: JsValue,
 ) -> Result<WasmPreparedMessage, JsError> {
     let opts: PrepareOptions =
@@ -2728,7 +2869,7 @@ pub fn wasm_prepare_multisig_approve(
     let nonce = parse_optional_nonce(opts.nonce)?;
 
     let prepared = prepare_multisig_approve(
-        MultisigApprove::new(multisig, proposal_id as u64),
+        MultisigApprove::new(multisig, parse_proposal_id(proposal_id.as_f64())?),
         opts.signature_domain,
         &account,
         signer.as_ref(),
@@ -2743,7 +2884,7 @@ pub fn wasm_prepare_multisig_approve(
 #[wasm_bindgen(js_name = prepareMultisigReject)]
 pub fn wasm_prepare_multisig_reject(
     multisig: &str,
-    proposal_id: f64,
+    #[wasm_bindgen(unchecked_param_type = "number")] proposal_id: JsValue,
     options: JsValue,
 ) -> Result<WasmPreparedMessage, JsError> {
     let opts: PrepareOptions =
@@ -2759,7 +2900,7 @@ pub fn wasm_prepare_multisig_reject(
     let nonce = parse_optional_nonce(opts.nonce)?;
 
     let prepared = prepare_multisig_reject(
-        MultisigReject::new(multisig, proposal_id as u64),
+        MultisigReject::new(multisig, parse_proposal_id(proposal_id.as_f64())?),
         opts.signature_domain,
         &account,
         signer.as_ref(),
@@ -2774,7 +2915,7 @@ pub fn wasm_prepare_multisig_reject(
 #[wasm_bindgen(js_name = prepareMultisigCancel)]
 pub fn wasm_prepare_multisig_cancel(
     multisig: &str,
-    proposal_id: f64,
+    #[wasm_bindgen(unchecked_param_type = "number")] proposal_id: JsValue,
     options: JsValue,
 ) -> Result<WasmPreparedMessage, JsError> {
     let opts: PrepareOptions =
@@ -2790,7 +2931,7 @@ pub fn wasm_prepare_multisig_cancel(
     let nonce = parse_optional_nonce(opts.nonce)?;
 
     let prepared = prepare_multisig_cancel(
-        MultisigCancel::new(multisig, proposal_id as u64),
+        MultisigCancel::new(multisig, parse_proposal_id(proposal_id.as_f64())?),
         opts.signature_domain,
         &account,
         signer.as_ref(),
@@ -2805,7 +2946,7 @@ pub fn wasm_prepare_multisig_cancel(
 #[wasm_bindgen(js_name = prepareMultisigExecute)]
 pub fn wasm_prepare_multisig_execute(
     multisig: &str,
-    proposal_id: f64,
+    #[wasm_bindgen(unchecked_param_type = "number")] proposal_id: JsValue,
     options: JsValue,
 ) -> Result<WasmPreparedMessage, JsError> {
     let opts: PrepareOptions =
@@ -2821,7 +2962,7 @@ pub fn wasm_prepare_multisig_execute(
     let nonce = parse_optional_nonce(opts.nonce)?;
 
     let prepared = prepare_multisig_execute(
-        MultisigExecute::new(multisig, proposal_id as u64),
+        MultisigExecute::new(multisig, parse_proposal_id(proposal_id.as_f64())?),
         opts.signature_domain,
         &account,
         signer.as_ref(),
@@ -2833,6 +2974,8 @@ pub fn wasm_prepare_multisig_execute(
 }
 
 /// Prepare a multisig policy update for external signing
+///
+/// Omitted timing options preserve the current policy settings.
 #[wasm_bindgen(js_name = prepareUpdateMultisigPolicy)]
 pub fn wasm_prepare_update_multisig_policy(
     multisig: &str,
@@ -2873,16 +3016,16 @@ pub fn wasm_prepare_update_multisig_policy(
         .map_err(|e| JsError::new(&e.to_string()))?;
     let nonce = parse_optional_nonce(opts.nonce)?;
 
-    let update = UpdateMultisigPolicy {
+    let update = Action::MultisigPolicyPatch(MultisigPolicyPatch {
         multisig,
-        signers,
-        threshold,
-        time_lock_secs: opts.time_lock_secs.unwrap_or(0),
-        proposal_lifetime_secs: opts.proposal_lifetime_secs.unwrap_or(7 * 24 * 3600),
-    };
+        signers: Some(signers),
+        threshold: Some(threshold),
+        time_lock_secs: opts.time_lock_secs,
+        proposal_lifetime_secs: opts.proposal_lifetime_secs,
+    });
 
-    let prepared = prepare_update_multisig_policy(
-        update,
+    let prepared = prepare_action(
+        &update,
         opts.signature_domain,
         &account,
         signer.as_ref(),

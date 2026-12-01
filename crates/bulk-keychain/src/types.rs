@@ -197,6 +197,12 @@ pub enum TimeInForce {
     Ioc,
     /// Add Liquidity Only - post-only, maker order
     Alo,
+    /// Slide a crossing post-only order to the most aggressive non-crossing tick.
+    #[serde(rename = "ALO_SLIDE")]
+    AloSlide,
+    /// Move a crossing post-only order to the same-side best price.
+    #[serde(rename = "ALO_JOIN")]
+    AloJoin,
 }
 
 impl TimeInForce {
@@ -206,6 +212,23 @@ impl TimeInForce {
             Self::Gtc => 0,
             Self::Ioc => 1,
             Self::Alo => 2,
+            Self::AloSlide => 3,
+            Self::AloJoin => 4,
+        }
+    }
+}
+
+impl std::str::FromStr for TimeInForce {
+    type Err = crate::Error;
+
+    fn from_str(value: &str) -> crate::Result<Self> {
+        match value {
+            "GTC" => Ok(Self::Gtc),
+            "IOC" => Ok(Self::Ioc),
+            "ALO" => Ok(Self::Alo),
+            "ALO_SLIDE" => Ok(Self::AloSlide),
+            "ALO_JOIN" => Ok(Self::AloJoin),
+            _ => Err(crate::Error::InvalidOrder(format!("invalid tif: {value}"))),
         }
     }
 }
@@ -277,6 +300,9 @@ pub struct Order {
     /// Isolated-margin lane flag
     #[serde(rename = "i", default)]
     pub iso: bool,
+    /// Resolved isolated account for order ID prediction.
+    #[serde(skip)]
+    pub iso_account: Option<Pubkey>,
     /// Order type
     #[serde(rename = "t")]
     pub order_type: OrderType,
@@ -332,6 +358,7 @@ impl Order {
             size,
             reduce_only: false,
             iso: false,
+            iso_account: None,
             order_type: OrderType::limit(tif),
             client_id: None,
             commission: None,
@@ -348,6 +375,7 @@ impl Order {
             size,
             reduce_only: false,
             iso: false,
+            iso_account: None,
             order_type: OrderType::market(),
             client_id: None,
             commission: None,
@@ -370,6 +398,13 @@ impl Order {
     /// Set isolated-margin flag
     pub fn isolated(mut self) -> Self {
         self.iso = true;
+        self
+    }
+
+    /// Set isolated margin and supply the resolved lane for order ID prediction.
+    pub fn with_iso_account(mut self, account: Pubkey) -> Self {
+        self.iso = true;
+        self.iso_account = Some(account);
         self
     }
 
@@ -804,10 +839,36 @@ pub type RevokeBuilderCode = RevokeCommissionFee;
 // Liquidator Config
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiquidatorExecutionMode {
+    #[default]
+    Normal,
+    Paused,
+    Dump,
+}
+
+impl std::str::FromStr for LiquidatorExecutionMode {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "normal" => Ok(Self::Normal),
+            "paused" => Ok(Self::Paused),
+            "dump" => Ok(Self::Dump),
+            _ => Err("execution mode must be normal, paused, or dump"),
+        }
+    }
+}
+
 /// Per-instrument liquidator limits
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LiquidatorInstrumentConfig {
     pub symbol: String,
+    pub execution_mode: LiquidatorExecutionMode,
+    /// Base delay between dump slices in seconds.
+    pub dump_retry_secs: u64,
     pub max_exposure: f64,
     pub reserve: f64,
     pub rfactor: f64,
@@ -817,9 +878,13 @@ pub struct LiquidatorInstrumentConfig {
     pub max_sweep_bps: f64,
     pub max_adl_notional: f64,
     pub max_adl_percent: f64,
+    /// Include the residual liquidation reserve in maintenance margin.
+    pub apply_reserve: bool,
 }
 
 impl LiquidatorInstrumentConfig {
+    pub const DEFAULT_DUMP_RETRY_SECS: u64 = 60;
+
     /// Create an instrument config with every limit zeroed
     pub fn new(symbol: impl Into<String>) -> Self {
         Self {
@@ -829,8 +894,29 @@ impl LiquidatorInstrumentConfig {
     }
 }
 
-/// Update the signing account's liquidator configuration
-#[derive(Debug, Clone, PartialEq, Default)]
+impl Default for LiquidatorInstrumentConfig {
+    fn default() -> Self {
+        Self {
+            symbol: String::new(),
+            execution_mode: LiquidatorExecutionMode::default(),
+            dump_retry_secs: Self::DEFAULT_DUMP_RETRY_SECS,
+            max_exposure: 0.0,
+            reserve: 0.0,
+            rfactor: 0.0,
+            volume_percent: 0.0,
+            volume_min: 0.0,
+            volume_rampup: 0,
+            max_sweep_bps: 0.0,
+            max_adl_notional: 0.0,
+            max_adl_percent: 0.0,
+            apply_reserve: false,
+        }
+    }
+}
+
+/// Update the signing account's liquidator configuration in SDK wire field order.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LiquidatorConfig {
     pub cross_exposure: f64,
     pub scoring_skew: f64,
@@ -838,6 +924,9 @@ pub struct LiquidatorConfig {
     pub toxicity: f64,
     pub urgency_size_fraction: f64,
     pub sweep_sds: f64,
+    /// Include sweep impact in liquidation equity and maintenance margin.
+    pub price_to_sweep: bool,
+    #[serde(serialize_with = "serialize_liquidator_instruments")]
     pub instruments: Vec<LiquidatorInstrumentConfig>,
 }
 
@@ -856,6 +945,7 @@ impl LiquidatorConfig {
             toxicity,
             urgency_size_fraction,
             sweep_sds,
+            price_to_sweep: false,
             instruments: Vec::new(),
         }
     }
@@ -869,41 +959,23 @@ impl LiquidatorConfig {
 
     /// Instruments in canonical (sorted-symbol) wire order
     pub fn sorted_instruments(&self) -> Vec<&LiquidatorInstrumentConfig> {
-        let mut sorted: Vec<_> = self.instruments.iter().collect();
-        sorted.sort_by(|a, b| a.symbol.cmp(&b.symbol));
-        sorted
+        sorted_liquidator_instruments(&self.instruments)
     }
 }
 
-/// Build the `liq` action body, with instruments in signed-byte order
-pub(crate) fn liquidator_config_to_json(config: &LiquidatorConfig) -> serde_json::Value {
-    let instruments: Vec<_> = config
-        .sorted_instruments()
-        .into_iter()
-        .map(|i| {
-            serde_json::json!({
-                "symbol": i.symbol,
-                "max_exposure": i.max_exposure,
-                "reserve": i.reserve,
-                "rfactor": i.rfactor,
-                "volume_percent": i.volume_percent,
-                "volume_min": i.volume_min,
-                "volume_rampup": i.volume_rampup,
-                "max_sweep_bps": i.max_sweep_bps,
-                "max_adl_notional": i.max_adl_notional,
-                "max_adl_percent": i.max_adl_percent,
-            })
-        })
-        .collect();
+fn sorted_liquidator_instruments(
+    instruments: &[LiquidatorInstrumentConfig],
+) -> Vec<&LiquidatorInstrumentConfig> {
+    let mut sorted: Vec<_> = instruments.iter().collect();
+    sorted.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+    sorted
+}
 
-    serde_json::json!({
-        "cross_exposure": config.cross_exposure,
-        "scoring_skew": config.scoring_skew,
-        "toxicity": config.toxicity,
-        "urgency_size_fraction": config.urgency_size_fraction,
-        "sweep_sds": config.sweep_sds,
-        "instruments": instruments,
-    })
+fn serialize_liquidator_instruments<S: Serializer>(
+    instruments: &[LiquidatorInstrumentConfig],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    sorted_liquidator_instruments(instruments).serialize(serializer)
 }
 
 // ============================================================================
@@ -1162,6 +1234,17 @@ impl MultisigPropose {
             proposal_lifetime_secs: None,
         }
     }
+
+    pub(crate) fn to_action_json(&self, actions: Vec<serde_json::Value>) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "m": self.multisig.to_base58(),
+            "a": actions,
+        });
+        if let Some(lifetime) = self.proposal_lifetime_secs {
+            body["l"] = serde_json::json!(lifetime);
+        }
+        serde_json::json!({ "msp": body })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1245,6 +1328,34 @@ impl UpdateMultisigPolicy {
     }
 }
 
+/// A policy update that preserves fields omitted from the transaction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultisigPolicyPatch {
+    #[serde(rename = "m", alias = "multisig")]
+    pub multisig: Pubkey,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signers: Option<Vec<Pubkey>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_lock_secs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposal_lifetime_secs: Option<u32>,
+}
+
+impl From<&UpdateMultisigPolicy> for MultisigPolicyPatch {
+    fn from(update: &UpdateMultisigPolicy) -> Self {
+        Self {
+            multisig: update.multisig,
+            signers: Some(update.signers.clone()),
+            threshold: Some(update.threshold),
+            time_lock_secs: Some(update.time_lock_secs),
+            proposal_lifetime_secs: Some(update.proposal_lifetime_secs),
+        }
+    }
+}
+
 // ============================================================================
 // Action (main enum)
 // ============================================================================
@@ -1292,6 +1403,8 @@ pub enum Action {
     MultisigExecute(MultisigExecute),
     /// Update a multisig policy
     UpdateMultisigPolicy(UpdateMultisigPolicy),
+    /// Update only the specified fields of a multisig policy
+    MultisigPolicyPatch(MultisigPolicyPatch),
     /// Approve a builder-code recipient
     ApproveCommissionFee(ApproveCommissionFee),
     /// Revoke a builder-code recipient
@@ -1322,7 +1435,7 @@ impl Action {
             Self::MultisigReject(_) => 33,
             Self::MultisigCancel(_) => 34,
             Self::MultisigExecute(_) => 35,
-            Self::UpdateMultisigPolicy(_) => 36,
+            Self::UpdateMultisigPolicy(_) | Self::MultisigPolicyPatch(_) => 36,
             Self::RenameSubAccount(_) => 37,
             Self::Withdraw(_) => 45,
             Self::WithdrawLockRecover(_) => 54,
@@ -1351,7 +1464,7 @@ impl Action {
             Self::MultisigReject(_) => "msr",
             Self::MultisigCancel(_) => "msc",
             Self::MultisigExecute(_) => "mse",
-            Self::UpdateMultisigPolicy(_) => "msu",
+            Self::UpdateMultisigPolicy(_) | Self::MultisigPolicyPatch(_) => "msu",
             Self::RenameSubAccount(_) => "renameSubAccount",
             Self::Withdraw(_) => "withdraw",
             Self::WithdrawLockRecover(_) => "withdrawLockRecover",

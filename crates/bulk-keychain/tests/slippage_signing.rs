@@ -135,8 +135,12 @@ fn limit_slippage_rejected_before_preparation_or_signing() {
 
 #[test]
 fn conditional_orders_use_v12_with_omitted_or_explicit_slippage() {
-    let account = Pubkey::from_bytes([4; 32]);
-    let stop = OrderItem::Stop(Stop {
+    let mut signer = Signer::new(
+        Keypair::from_secret_key(&[9; 32]).unwrap(),
+        SignatureDomain::Devnet,
+    );
+    let account = signer.pubkey();
+    let stop = Stop {
         symbol: "BTC-USD".into(),
         is_buy: false,
         size: 1.0,
@@ -145,7 +149,17 @@ fn conditional_orders_use_v12_with_omitted_or_explicit_slippage() {
         iso: false,
         commission: None,
         slippage: None,
-    });
+    };
+    let take_profit = TakeProfit {
+        symbol: "BTC-USD".into(),
+        is_buy: true,
+        size: 1.0,
+        trigger_price: 110_000.0,
+        limit_price: f64::NAN,
+        iso: false,
+        commission: None,
+        slippage: Some(35.0),
+    };
     let range = OrderItem::RangeOco(RangeOco {
         symbol: "BTC-USD".into(),
         is_buy: true,
@@ -168,29 +182,51 @@ fn conditional_orders_use_v12_with_omitted_or_explicit_slippage() {
         limit_price: None,
         iso: false,
         commission: None,
-        slippage: None,
+        slippage: Some(75.0),
     });
 
-    for orders in [
-        vec![stop],
-        vec![range],
-        vec![OrderItem::TriggerBasket(TriggerBasket {
+    let orders = vec![
+        OrderItem::Stop(stop.clone()),
+        OrderItem::Stop(Stop {
+            slippage: Some(15.0),
+            ..stop
+        }),
+        OrderItem::TakeProfit(take_profit),
+        range,
+        OrderItem::TriggerBasket(TriggerBasket {
             symbol: "BTC-USD".into(),
             is_buy: true,
             trigger_price: 100_000.0,
+            actions: vec![trailing.clone()],
+        }),
+        OrderItem::OnFill(OnFill {
+            trigger: Box::new(
+                Order::limit("BTC-USD", true, 100_000.0, 1.0, TimeInForce::Gtc).into(),
+            ),
             actions: vec![trailing],
-        })],
-    ] {
-        let prepared = prepare_action(
-            &Action::Order { orders },
-            SignatureDomain::Devnet,
-            &account,
-            None,
-            Some(42),
-        )
-        .unwrap();
-        assert!(prepared.message_bytes.starts_with(&12u32.to_le_bytes()));
-    }
+        }),
+    ];
+    let action = Action::Order { orders };
+    let prepared =
+        prepare_action(&action, SignatureDomain::Devnet, &account, None, Some(42)).unwrap();
+    let signed = signer.sign_action(&action, 42, &account).unwrap();
+
+    assert!(prepared.message_bytes.starts_with(&12u32.to_le_bytes()));
+    assert_eq!(signed.actions, prepared.actions);
+    assert_eq!(signed.signature, signer.sign_bytes(&prepared.message_bytes));
+    assert!(signed.actions[0]["st"].get("slippage").is_none());
+    assert_eq!(signed.actions[1]["st"]["slippage"], 15.0);
+    assert_eq!(signed.actions[2]["tp"]["slippage"], 35.0);
+    assert_eq!(signed.actions[3]["rng"]["slSlippage"], 25.0);
+    assert_eq!(signed.actions[3]["rng"]["tpSlippage"], 50.0);
+    assert_eq!(
+        signed.actions[4]["trig"]["actions"][0]["trl"]["slippage"],
+        75.0
+    );
+    assert_eq!(
+        signed.actions[5]["of"]["actions"][0]["trl"]["slippage"],
+        75.0
+    );
 }
 
 #[test]

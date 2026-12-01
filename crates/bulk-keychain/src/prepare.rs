@@ -1,6 +1,6 @@
 //! Message preparation for external wallet signing.
 
-use crate::order_id::compute_order_item_id_at_index;
+use crate::order_id::predict_order_item_id_at_index;
 use crate::sdk_compat::{serialize_actions_for_sdk_signing, serialize_for_sdk_signing};
 use crate::types::*;
 use crate::{Error, Result};
@@ -109,7 +109,7 @@ pub fn prepare_actions(
         let action_index = wire_actions.len() as u32;
         if let Action::Order { orders } = action {
             for (offset, order) in orders.iter().enumerate() {
-                if let Some(id) = compute_order_item_id_at_index(
+                if let Some(id) = predict_order_item_id_at_index(
                     order,
                     action_index + offset as u32,
                     nonce,
@@ -130,7 +130,7 @@ pub fn prepare_actions(
     };
 
     Ok(PreparedMessage {
-        version: 12,
+        version: crate::sdk_compat::SIGNING_VERSION,
         message_bytes,
         order_id,
         order_ids,
@@ -429,7 +429,7 @@ pub fn prepare_action(
     let order_ids = compute_action_order_ids(action, nonce, account);
 
     Ok(PreparedMessage {
-        version: 12,
+        version: crate::sdk_compat::SIGNING_VERSION,
         message_bytes,
         order_id,
         order_ids,
@@ -444,7 +444,7 @@ fn compute_action_order_id(action: &Action, nonce: u64, account: &Pubkey) -> Opt
     match action {
         Action::Order { orders } if orders.len() == 1 => {
             let mut scratch = Vec::with_capacity(96);
-            compute_order_item_id_at_index(&orders[0], 0, nonce, account, &mut scratch)
+            predict_order_item_id_at_index(&orders[0], 0, nonce, account, &mut scratch)
                 .map(|id| id.to_base58())
         }
         _ => None,
@@ -458,7 +458,7 @@ fn compute_action_order_ids(action: &Action, nonce: u64, account: &Pubkey) -> Op
             let mut ids = Vec::with_capacity(orders.len());
             for (idx, item) in orders.iter().enumerate() {
                 if let Some(id) =
-                    compute_order_item_id_at_index(item, idx as u32, nonce, account, &mut scratch)
+                    predict_order_item_id_at_index(item, idx as u32, nonce, account, &mut scratch)
                 {
                     ids.push(id.to_base58());
                 }
@@ -485,7 +485,7 @@ pub fn prepare_all(
         return Ok(vec![]);
     }
 
-    let base = base_nonce.unwrap_or_else(crate::nonce::current_timestamp_nanos);
+    let base = crate::nonce::batch_base_nonce(base_nonce, items.len())?;
     let signer_pubkey = signer.unwrap_or(account);
 
     if items.len() < PARALLEL_THRESHOLD {
@@ -527,7 +527,7 @@ fn prepare_single_item(
     nonce: u64,
 ) -> Result<PreparedMessage> {
     let mut scratch = Vec::with_capacity(96);
-    let order_id = compute_order_item_id_at_index(&item, 0, nonce, account, &mut scratch)
+    let order_id = predict_order_item_id_at_index(&item, 0, nonce, account, &mut scratch)
         .map(|id| id.to_base58());
     let action = Action::Order { orders: vec![item] };
 
@@ -542,7 +542,7 @@ fn prepare_single_item(
     let actions = action_to_json(&action)?;
 
     Ok(PreparedMessage {
-        version: 12,
+        version: crate::sdk_compat::SIGNING_VERSION,
         message_bytes,
         order_id,
         order_ids: None,
@@ -553,17 +553,66 @@ fn prepare_single_item(
     })
 }
 
-/// Finalize after verifying the named signer's signature and account/nonce suffix.
-///
-/// Actions and order IDs must remain the original trusted prepare output: this
-/// does not rederive canonical message bytes from the action JSON.
+/// Finalize after checking the canonical V12 bytes and verifying the named signer.
 pub fn finalize_transaction(
     prepared: PreparedMessage,
     signature: &str,
 ) -> Result<SignedTransaction> {
+    validate_prepared_message(&prepared)?;
     finalize_with_message(prepared, signature, None)
 }
 
+pub(crate) fn validate_prepared_message(prepared: &PreparedMessage) -> Result<SignatureDomain> {
+    if prepared.actions.is_empty() {
+        return Err(Error::EmptyOrders);
+    }
+    let body = prepared
+        .message_bytes
+        .strip_prefix(&crate::sdk_compat::SIGNING_VERSION.to_le_bytes())
+        .filter(|_| prepared.version == crate::sdk_compat::SIGNING_VERSION)
+        .ok_or_else(|| {
+            Error::SigningFailed(
+                "prepared transaction version does not match V12 signing bytes".into(),
+            )
+        })?;
+    let account = Pubkey::from_base58(&prepared.account)?;
+    let suffix = body
+        .len()
+        .checked_sub(41)
+        .and_then(|offset| body.get(offset..))
+        .ok_or_else(|| {
+            Error::SigningFailed("prepared message is missing its signing suffix".into())
+        })?;
+    if suffix[..8] != prepared.nonce.to_le_bytes() || suffix[8..40] != account.as_bytes()[..] {
+        return Err(Error::SigningFailed(
+            "prepared account or nonce does not match message bytes".into(),
+        ));
+    }
+    let domain = match suffix[40] {
+        1 => SignatureDomain::Mainnet,
+        2 => SignatureDomain::Testnet,
+        3 => SignatureDomain::Devnet,
+        _ => {
+            return Err(Error::SigningFailed(
+                "invalid prepared network domain".into(),
+            ))
+        }
+    };
+    let canonical = crate::sdk_compat::serialize_prepared_actions(
+        &prepared.actions,
+        domain,
+        prepared.nonce,
+        &account,
+    )?;
+    if canonical != prepared.message_bytes {
+        return Err(Error::SigningFailed(
+            "prepared actions do not match canonical V12 signing bytes".into(),
+        ));
+    }
+    Ok(domain)
+}
+
+// Callers validate the raw preparation before using its bytes or finalizing.
 pub(crate) fn finalize_with_message(
     prepared: PreparedMessage,
     signature: &str,
@@ -574,32 +623,12 @@ pub(crate) fn finalize_with_message(
             "signature must encode exactly 64 bytes".into(),
         ));
     }
-    if prepared.actions.is_empty() {
-        return Err(Error::EmptyOrders);
-    }
     let signature_bytes = bs58::decode(signature)
         .into_vec()
         .map_err(|_| Error::SigningFailed("signature must be base58".into()))?;
     let decoded_signature = ed25519_dalek::Signature::from_slice(&signature_bytes)
         .map_err(|_| Error::InvalidSignatureLength(signature_bytes.len()))?;
-    let account = Pubkey::from_base58(&prepared.account)?;
     let signer = Pubkey::from_base58(&prepared.signer)?;
-    let suffix = prepared
-        .message_bytes
-        .len()
-        .checked_sub(41)
-        .and_then(|offset| prepared.message_bytes.get(offset..))
-        .ok_or_else(|| {
-            Error::SigningFailed("prepared message is missing its signing suffix".into())
-        })?;
-    if suffix[..8] != prepared.nonce.to_le_bytes()
-        || suffix[8..40] != account.as_bytes()[..]
-        || !matches!(suffix[40], 1..=3)
-    {
-        return Err(Error::SigningFailed(
-            "prepared account, nonce, or network domain does not match message bytes".into(),
-        ));
-    }
     ed25519_dalek::VerifyingKey::from_bytes(signer.as_bytes())
         .and_then(|key| {
             key.verify_strict(
@@ -655,7 +684,7 @@ pub fn finalize_all(
         .collect()
 }
 
-fn action_to_json(action: &Action) -> Result<Vec<serde_json::Value>> {
+pub(crate) fn action_to_json(action: &Action) -> Result<Vec<serde_json::Value>> {
     match action {
         Action::Order { orders } => orders.iter().map(order_item_to_json).collect(),
         Action::Faucet(faucet) => {
@@ -761,12 +790,7 @@ fn action_to_json(action: &Action) -> Result<Vec<serde_json::Value>> {
             for inner in &action.actions {
                 inner_actions.extend(action_to_json(inner)?);
             }
-            Ok(vec![json!({
-                "msp": {
-                    "m": action.multisig.to_base58(),
-                    "a": inner_actions,
-                }
-            })])
+            Ok(vec![action.to_action_json(inner_actions)])
         }
         Action::MultisigApprove(action) => Ok(vec![json!({
             "msa": {
@@ -793,14 +817,9 @@ fn action_to_json(action: &Action) -> Result<Vec<serde_json::Value>> {
             }
         })]),
         Action::UpdateMultisigPolicy(action) => Ok(vec![json!({
-            "msu": {
-                "m": action.multisig.to_base58(),
-                "signers": action.signers.iter().map(Pubkey::to_base58).collect::<Vec<_>>(),
-                "threshold": action.threshold,
-                "timeLockSecs": action.time_lock_secs,
-                "proposalLifetimeSecs": action.proposal_lifetime_secs,
-            }
+            "msu": MultisigPolicyPatch::from(action)
         })]),
+        Action::MultisigPolicyPatch(action) => Ok(vec![json!({ "msu": action })]),
         Action::ApproveCommissionFee(action) => Ok(vec![json!({
             "abc": {
                 "to": action.to.to_base58(),
@@ -812,27 +831,20 @@ fn action_to_json(action: &Action) -> Result<Vec<serde_json::Value>> {
                 "to": action.to.to_base58()
             }
         })]),
-        Action::UpdateLiquidatorConfig(config) => {
-            Ok(vec![json!({ "liq": liquidator_config_to_json(config) })])
-        }
+        Action::UpdateLiquidatorConfig(config) => Ok(vec![json!({ "liq": config })]),
     }
 }
 
-fn order_item_to_json(item: &OrderItem) -> Result<serde_json::Value> {
+pub(crate) fn order_item_to_json(item: &OrderItem) -> Result<serde_json::Value> {
     match item {
         OrderItem::Order(order) => match &order.order_type {
             OrderType::Limit { tif } => {
-                let tif_str = match tif {
-                    TimeInForce::Gtc => "GTC",
-                    TimeInForce::Ioc => "IOC",
-                    TimeInForce::Alo => "ALO",
-                };
                 let mut body = json!({
                     "c": order.symbol,
                     "b": order.is_buy,
                     "px": order.price,
                     "sz": order.size,
-                    "tif": tif_str,
+                    "tif": tif,
                     "r": order.reduce_only,
                     "i": order.iso
                 });
@@ -1009,21 +1021,32 @@ mod tests {
 
     #[test]
     fn test_prepare_modify_uses_compact_sdk_keys() {
-        let keypair = Keypair::generate();
+        let keypair = Keypair::from_secret_key(&[9; 32]).unwrap();
         let account = keypair.pubkey();
-        let modify = Modify::new(Hash::random(), "BTC-USD", 0.25);
+        let amount = 1.000000005;
+        let modify = Modify::new(Hash::from_bytes([9; 32]), "BTC-USD", amount);
         let prepared = prepare_message(
             OrderItem::Modify(modify),
             SignatureDomain::Devnet,
             &account,
             None,
-            Some(1234567890),
+            Some(42),
         )
         .unwrap();
 
+        // SDK V12 signable_bytes_into for this transaction.
+        assert_eq!(
+            hex::encode(&prepared.message_bytes),
+            concat!(
+                "0c000000010000000000000002000000",
+                "0909090909090909090909090909090909090909090909090909090909090909",
+                "07000000000000004254432d55534401e1f505000000002a00000000000000",
+                "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f61803"
+            )
+        );
         let mod_obj = prepared.actions[0].get("mod").unwrap();
         assert!(mod_obj.get("c").is_some());
-        assert!(mod_obj.get("sz").is_some());
+        assert_eq!(mod_obj["sz"], json!(amount));
         assert!(mod_obj.get("symbol").is_none());
         assert!(mod_obj.get("amount").is_none());
     }
@@ -1043,6 +1066,7 @@ mod tests {
                 max_sweep_bps: 100.0,
                 max_adl_notional: 0.0,
                 max_adl_percent: 0.0,
+                ..Default::default()
             },
         );
         let prepared = prepare_update_liquidator_config(
@@ -1057,7 +1081,11 @@ mod tests {
         let liq = prepared.actions[0]["liq"].as_object().unwrap();
         assert_eq!(liq["urgency_size_fraction"], 0.25);
         assert_eq!(liq["sweep_sds"], 2.0);
+        assert_eq!(liq["price_to_sweep"], false);
         let instrument = liq["instruments"][0].as_object().unwrap();
+        assert_eq!(instrument["execution_mode"], "normal");
+        assert_eq!(instrument["dump_retry_secs"], 60);
+        assert_eq!(instrument["apply_reserve"], false);
         for field in [
             "max_exposure",
             "reserve",
@@ -1073,7 +1101,6 @@ mod tests {
         }
         assert!(!instrument.contains_key("premium_min"));
         assert!(!instrument.contains_key("fee"));
-        assert!(!liq.contains_key("price_to_sweep"));
     }
 
     #[test]
@@ -1118,8 +1145,8 @@ mod tests {
 
         assert_eq!(prepared.actions.len(), 2);
         assert!(prepared.actions[0].get("transfer").is_some());
-        assert!(prepared.actions[1].get("m").is_some());
-        assert!(prepared.order_id.is_some());
+        assert_eq!(prepared.actions[1]["m"]["i"], true);
+        assert!(prepared.order_id.is_none());
         assert!(prepared.order_ids.is_none());
     }
 

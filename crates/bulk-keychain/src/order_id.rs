@@ -7,29 +7,37 @@
 //! Where:
 //! - `seqno` is the action index in the transaction (u32 LE)
 //! - `action` uses BULK-SDK's bincode/serde representation
-//! - `account` is the trading account pubkey bytes
+//! - `account` is the execution account pubkey (the isolated lane for an ISO order)
 //! - `nonce` is u64 LE
 
 use crate::sdk_compat::compute_order_item_id_with_seqno;
 use crate::types::*;
 
-/// Compute order ID for an order item, assuming `signer == owner`.
+/// Compute an order ID using the resolved execution account.
 ///
-/// Returns `Some(Hash)` only for `OrderItem::Order`, otherwise `None`.
-pub fn compute_order_item_id(item: &OrderItem, nonce: u64, owner: &Pubkey) -> Option<Hash> {
+/// Pass the isolated lane address for an isolated order. Returns `None` for
+/// items without a computable order ID.
+pub fn compute_order_item_id(item: &OrderItem, nonce: u64, account: &Pubkey) -> Option<Hash> {
     let mut scratch = Vec::with_capacity(96);
-    compute_order_item_id_at_index(item, 0, nonce, owner, &mut scratch)
+    compute_order_item_id_with_seqno(item, 0, nonce, account, &mut scratch)
 }
 
 #[inline]
-pub(crate) fn compute_order_item_id_at_index(
+pub(crate) fn predict_order_item_id_at_index(
     item: &OrderItem,
     seqno: u32,
     nonce: u64,
     account: &Pubkey,
     scratch: &mut Vec<u8>,
 ) -> Option<Hash> {
-    compute_order_item_id_with_seqno(item, seqno, nonce, account, scratch)
+    // The SDK hashes an ISO order with its resolved lane address.
+    let execution_account = match item {
+        OrderItem::Order(order) if order.iso => {
+            order.iso_account.as_ref().filter(|lane| *lane != account)?
+        }
+        _ => account,
+    };
+    compute_order_item_id_with_seqno(item, seqno, nonce, execution_account, scratch)
 }
 
 /// Compute order ID for a limit order.
@@ -53,6 +61,7 @@ pub fn compute_limit_order_id(
         order_type: OrderType::Limit { tif },
         reduce_only,
         iso: false,
+        iso_account: None,
         client_id: None,
         commission: None,
         slippage: None,
@@ -81,6 +90,7 @@ pub fn compute_market_order_id(
         },
         reduce_only,
         iso: false,
+        iso_account: None,
         client_id: None,
         commission: None,
         slippage: None,
@@ -104,6 +114,7 @@ fn compute_order_id_at_index(order: &Order, seqno: u32, nonce: u64, owner: &Pubk
             },
             reduce_only: order.reduce_only,
             iso: order.iso,
+            iso_account: order.iso_account,
             client_id: order.client_id,
             commission: order.commission,
             slippage: order.slippage,
@@ -116,10 +127,12 @@ fn compute_order_id_at_index(order: &Order, seqno: u32, nonce: u64, owner: &Pubk
         .unwrap_or_else(|| unreachable!("normalized order serialization should always succeed"))
 }
 
-/// Compute order ID for an order assuming `signer == owner`.
+/// Compute an order ID using the resolved execution account.
+///
+/// Pass the isolated lane address for an isolated order.
 #[inline]
-pub fn compute_order_id(order: &Order, nonce: u64, owner: &Pubkey) -> Hash {
-    compute_order_id_at_index(order, 0, nonce, owner)
+pub fn compute_order_id(order: &Order, nonce: u64, account: &Pubkey) -> Hash {
+    compute_order_id_at_index(order, 0, nonce, account)
 }
 
 // ============================================================================

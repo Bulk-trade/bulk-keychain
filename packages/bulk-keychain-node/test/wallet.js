@@ -30,3 +30,19 @@ test('offchain unsupported actions and invalid modes reject',()=>{
  assert.throws(()=>n.prepareWalletMessage(raw,'invalid'));
  assert.ok(n.prepareWalletMessage(raw,'raw'));
 });
+
+test('wallet preparation, signing and finalization check the underlying actions', () => {
+  const raw = n.prepareOrder(limit, opts);
+  const actions = JSON.parse(raw.actions);
+  actions[0].l.px = 101;
+  const changed = {...raw, actions:JSON.stringify(actions)};
+  const error = /prepared actions do not match canonical V12 signing bytes/;
+  for (const mode of ['raw', 'base58', 'offchain']) {
+    const wallet = n.prepareWalletMessage(raw, mode);
+    const signature = signer.signBytes(wallet.messageBytes);
+    const changedWallet = {...wallet, prepared:changed};
+    assert.throws(() => n.prepareWalletMessage(changed, mode), error);
+    assert.throws(() => signer.signWalletPrepared(changedWallet), error);
+    assert.throws(() => n.finalizeWalletMessage(changedWallet, signature), error);
+  }
+});

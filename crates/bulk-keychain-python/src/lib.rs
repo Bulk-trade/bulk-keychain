@@ -215,29 +215,11 @@ impl PySigner {
     /// Returns:
     ///     SignedTransaction dict ready for API submission
     fn sign_prepared(&self, prepared: &Bound<'_, PyDict>) -> PyResult<PyObject> {
-        let signer: String = prepared
-            .get_item("signer")?
-            .ok_or_else(|| PyValueError::new_err("Missing 'signer'"))?
-            .extract()?;
-        let my_pubkey = self.inner.pubkey().to_base58();
-        if signer != my_pubkey {
-            return Err(PyValueError::new_err(format!(
-                "Prepared message signer {signer} does not match signer pubkey {my_pubkey}"
-            )));
-        }
-
-        let message_bytes: Vec<u8> = prepared
-            .get_item("message_bytes")?
-            .ok_or_else(|| PyValueError::new_err("Missing 'message_bytes'"))?
-            .extract()?;
-
-        if message_bytes.last().copied() != Some(self.inner.signature_domain() as u8) {
-            return Err(PyValueError::new_err(
-                "Prepared message network domain does not match signer",
-            ));
-        }
-        let signature = self.inner.sign_bytes(&message_bytes);
-        py_finalize_transaction(prepared, &signature)
+        let signed = self
+            .inner
+            .sign_prepared(prepared_from_py(prepared)?)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        signed_to_py(prepared.py(), &signed)
     }
 
     // ========================================================================
@@ -653,6 +635,21 @@ fn parse_liquidator_config(obj: &Bound<'_, PyAny>) -> PyResult<LiquidatorConfig>
                         .get_item("symbol")?
                         .ok_or_else(|| PyValueError::new_err("Missing 'symbol'"))?
                         .extract()?,
+                    execution_mode: inst
+                        .get_item("execution_mode")?
+                        .map(|value| {
+                            value
+                                .extract::<String>()?
+                                .parse()
+                                .map_err(PyValueError::new_err)
+                        })
+                        .transpose()?
+                        .unwrap_or_default(),
+                    dump_retry_secs: inst
+                        .get_item("dump_retry_secs")?
+                        .map(|value| value.extract())
+                        .transpose()?
+                        .unwrap_or(LiquidatorInstrumentConfig::DEFAULT_DUMP_RETRY_SECS),
                     max_exposure: f64_field(inst, "max_exposure")?,
                     reserve: f64_field(inst, "reserve")?,
                     rfactor: f64_field(inst, "rfactor")?,
@@ -662,6 +659,11 @@ fn parse_liquidator_config(obj: &Bound<'_, PyAny>) -> PyResult<LiquidatorConfig>
                     max_sweep_bps: f64_field(inst, "max_sweep_bps")?,
                     max_adl_notional: f64_field(inst, "max_adl_notional")?,
                     max_adl_percent: f64_field(inst, "max_adl_percent")?,
+                    apply_reserve: inst
+                        .get_item("apply_reserve")?
+                        .map(|value| value.extract())
+                        .transpose()?
+                        .unwrap_or_default(),
                 })
             })
             .collect::<PyResult<Vec<_>>>()?,
@@ -674,13 +676,52 @@ fn parse_liquidator_config(obj: &Bound<'_, PyAny>) -> PyResult<LiquidatorConfig>
         toxicity: f64_field(dict, "toxicity")?,
         urgency_size_fraction: f64_field(dict, "urgency_size_fraction")?,
         sweep_sds: f64_field(dict, "sweep_sds")?,
+        price_to_sweep: dict
+            .get_item("price_to_sweep")?
+            .map(|value| value.extract())
+            .transpose()?
+            .unwrap_or_default(),
         instruments,
     })
 }
 
 fn parse_order_item(obj: &Bound<'_, PyAny>) -> PyResult<OrderItem> {
     let dict = obj.downcast::<PyDict>()?;
+    let item = parse_order_item_fields(dict)?;
+    let Some(on_fill) = dict.get_item("on_fill")? else {
+        return Ok(item);
+    };
+    let raw_actions = on_fill
+        .downcast::<PyDict>()?
+        .get_item("actions")?
+        .ok_or_else(|| PyValueError::new_err("Missing on_fill.actions"))?;
+    let actions = raw_actions.downcast::<PyList>()?;
+    if actions.is_empty() {
+        return Err(PyValueError::new_err(
+            "on_fill requires at least one consequent action",
+        ));
+    }
+    let actions = actions
+        .iter()
+        .map(|action| {
+            let dict = action.downcast::<PyDict>()?;
+            if dict.get_item("on_fill")?.is_some() {
+                return Err(PyValueError::new_err("nested on_fill is not supported"));
+            }
+            let item = parse_order_item_fields(dict)?;
+            if matches!(item, OrderItem::OnFill(_)) {
+                return Err(PyValueError::new_err("nested on_fill is not supported"));
+            }
+            Ok(item)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(OrderItem::OnFill(OnFill {
+        trigger: Box::new(item),
+        actions,
+    }))
+}
 
+fn parse_order_item_fields(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
     let item_type: String = dict
         .get_item("type")?
         .ok_or_else(|| PyValueError::new_err("Missing 'type' field"))?
@@ -706,11 +747,13 @@ fn parse_order_item(obj: &Bound<'_, PyAny>) -> PyResult<OrderItem> {
                 .extract()?;
             let reduce_only: bool = dict
                 .get_item("reduce_only")?
-                .map(|v| v.extract().unwrap_or(false))
+                .map(|value| value.extract())
+                .transpose()?
                 .unwrap_or(false);
             let iso: bool = dict
                 .get_item("iso")?
-                .map(|v| v.extract().unwrap_or(false))
+                .map(|value| value.extract())
+                .transpose()?
                 .unwrap_or(false);
 
             let order_type = if let Some(ot) = dict.get_item("order_type")? {
@@ -724,29 +767,24 @@ fn parse_order_item(obj: &Bound<'_, PyAny>) -> PyResult<OrderItem> {
                     "limit" => {
                         let tif_str: String = ot_dict
                             .get_item("tif")?
-                            .map(|v| v.extract().unwrap_or("GTC".to_string()))
+                            .map(|value| value.extract())
+                            .transpose()?
                             .unwrap_or_else(|| "GTC".to_string());
-                        let tif = match tif_str.to_uppercase().as_str() {
-                            "GTC" => TimeInForce::Gtc,
-                            "IOC" => TimeInForce::Ioc,
-                            "ALO" => TimeInForce::Alo,
-                            _ => {
-                                return Err(PyValueError::new_err(format!(
-                                    "Invalid tif: {}",
-                                    tif_str
-                                )))
-                            }
-                        };
+                        let tif = tif_str.to_ascii_uppercase().parse().map_err(|_| {
+                            PyValueError::new_err(format!("Invalid tif: {tif_str}"))
+                        })?;
                         OrderType::limit(tif)
                     }
                     "trigger" | "market" => {
                         let is_market: bool = ot_dict
                             .get_item("is_market")?
-                            .map(|v| v.extract().unwrap_or(true))
+                            .map(|value| value.extract())
+                            .transpose()?
                             .unwrap_or(true);
                         let trigger_px: f64 = ot_dict
                             .get_item("trigger_px")?
-                            .map(|v| v.extract().unwrap_or(0.0))
+                            .map(|value| value.extract())
+                            .transpose()?
                             .unwrap_or(0.0);
                         OrderType::Trigger {
                             is_market,
@@ -781,6 +819,15 @@ fn parse_order_item(obj: &Bound<'_, PyAny>) -> PyResult<OrderItem> {
                 size,
                 reduce_only,
                 iso,
+                iso_account: dict
+                    .get_item("iso_account")?
+                    .filter(|value| !value.is_none())
+                    .map(|value| {
+                        let address = value.extract::<String>()?;
+                        Pubkey::from_base58(&address)
+                            .map_err(|e| PyValueError::new_err(e.to_string()))
+                    })
+                    .transpose()?,
                 order_type,
                 client_id,
                 commission: {
@@ -831,7 +878,8 @@ fn parse_order_item(obj: &Bound<'_, PyAny>) -> PyResult<OrderItem> {
         "cancel_all" => {
             let symbols: Vec<String> = dict
                 .get_item("symbols")?
-                .map(|v| v.extract().unwrap_or_default())
+                .map(|value| value.extract())
+                .transpose()?
                 .unwrap_or_default();
 
             Ok(OrderItem::CancelAll(CancelAll::for_symbols(symbols)))
@@ -855,11 +903,14 @@ fn parse_order_item(obj: &Bound<'_, PyAny>) -> PyResult<OrderItem> {
                 .extract()?;
             let limit_price: f64 = dict
                 .get_item("limit_price")?
-                .map(|v| v.extract().unwrap_or(f64::NAN))
+                .filter(|value| !value.is_none())
+                .map(|value| parse_order_limit(&value))
+                .transpose()?
                 .unwrap_or(f64::NAN);
             let iso: bool = dict
                 .get_item("iso")?
-                .map(|v| v.extract().unwrap_or(false))
+                .map(|value| value.extract())
+                .transpose()?
                 .unwrap_or(false);
             Ok(OrderItem::Stop(Stop {
                 symbol,
@@ -894,11 +945,14 @@ fn parse_order_item(obj: &Bound<'_, PyAny>) -> PyResult<OrderItem> {
                 .extract()?;
             let limit_price: f64 = dict
                 .get_item("limit_price")?
-                .map(|v| v.extract().unwrap_or(f64::NAN))
+                .filter(|value| !value.is_none())
+                .map(|value| parse_order_limit(&value))
+                .transpose()?
                 .unwrap_or(f64::NAN);
             let iso: bool = dict
                 .get_item("iso")?
-                .map(|v| v.extract().unwrap_or(false))
+                .map(|value| value.extract())
+                .transpose()?
                 .unwrap_or(false);
             Ok(OrderItem::TakeProfit(TakeProfit {
                 symbol,
@@ -937,15 +991,20 @@ fn parse_order_item(obj: &Bound<'_, PyAny>) -> PyResult<OrderItem> {
                 .extract()?;
             let limit_min: f64 = dict
                 .get_item("lmin")?
-                .map(|v| v.extract().unwrap_or(f64::NAN))
+                .filter(|value| !value.is_none())
+                .map(|value| parse_order_limit(&value))
+                .transpose()?
                 .unwrap_or(f64::NAN);
             let limit_max: f64 = dict
                 .get_item("lmax")?
-                .map(|v| v.extract().unwrap_or(f64::NAN))
+                .filter(|value| !value.is_none())
+                .map(|value| parse_order_limit(&value))
+                .transpose()?
                 .unwrap_or(f64::NAN);
             let iso: bool = dict
                 .get_item("iso")?
-                .map(|v| v.extract().unwrap_or(false))
+                .map(|value| value.extract())
+                .transpose()?
                 .unwrap_or(false);
             Ok(OrderItem::RangeOco(RangeOco {
                 symbol,
@@ -1035,11 +1094,15 @@ fn parse_order_item(obj: &Bound<'_, PyAny>) -> PyResult<OrderItem> {
                 .get_item("step_bps")?
                 .ok_or_else(|| PyValueError::new_err("Missing 'step_bps'"))?
                 .extract()?;
-            let limit_price: Option<f64> =
-                dict.get_item("limit_price")?.and_then(|v| v.extract().ok());
+            let limit_price = dict
+                .get_item("limit_price")?
+                .filter(|value| !value.is_none())
+                .map(|value| parse_order_limit(&value))
+                .transpose()?;
             let iso: bool = dict
                 .get_item("iso")?
-                .map(|v| v.extract().unwrap_or(false))
+                .map(|value| value.extract())
+                .transpose()?
                 .unwrap_or(false);
             Ok(OrderItem::TrailingStop(TrailingStop {
                 symbol,
@@ -1061,6 +1124,14 @@ fn parse_order_item(obj: &Bound<'_, PyAny>) -> PyResult<OrderItem> {
             item_type
         ))),
     }
+}
+
+fn parse_order_limit(value: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let limit: f64 = value.extract()?;
+    if !limit.is_finite() {
+        return Err(PyValueError::new_err("limit price must be finite"));
+    }
+    Ok(limit)
 }
 
 fn parse_order_item_for_id(obj: &Bound<'_, PyAny>) -> PyResult<OrderItem> {
@@ -1118,22 +1189,23 @@ fn parse_compact_order_item(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
             .extract()?;
         let reduce_only: bool = limit
             .get_item("r")?
-            .map(|v| v.extract().unwrap_or(false))
+            .map(|value| value.extract())
+            .transpose()?
             .unwrap_or(false);
         let iso: bool = limit
             .get_item("i")?
-            .map(|v| v.extract().unwrap_or(false))
+            .map(|value| value.extract())
+            .transpose()?
             .unwrap_or(false);
         let tif_str: String = limit
             .get_item("tif")?
-            .map(|v| v.extract().unwrap_or("GTC".to_string()))
+            .map(|value| value.extract())
+            .transpose()?
             .unwrap_or_else(|| "GTC".to_string());
-        let tif = match tif_str.to_uppercase().as_str() {
-            "GTC" => TimeInForce::Gtc,
-            "IOC" => TimeInForce::Ioc,
-            "ALO" => TimeInForce::Alo,
-            _ => return Err(PyValueError::new_err(format!("Invalid l.tif: {}", tif_str))),
-        };
+        let tif = tif_str
+            .to_ascii_uppercase()
+            .parse()
+            .map_err(|_| PyValueError::new_err(format!("Invalid l.tif: {tif_str}")))?;
         let client_id = if let Some(cloid) = limit.get_item("cloid")? {
             let cloid_str: String = cloid.extract()?;
             Some(Hash::from_base58(&cloid_str).map_err(|e| PyValueError::new_err(e.to_string()))?)
@@ -1148,6 +1220,7 @@ fn parse_compact_order_item(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
             size,
             reduce_only,
             iso,
+            iso_account: None,
             order_type: OrderType::Limit { tif },
             client_id,
             commission: {
@@ -1178,11 +1251,13 @@ fn parse_compact_order_item(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
             .extract()?;
         let reduce_only: bool = market
             .get_item("r")?
-            .map(|v| v.extract().unwrap_or(false))
+            .map(|value| value.extract())
+            .transpose()?
             .unwrap_or(false);
         let iso: bool = market
             .get_item("i")?
-            .map(|v| v.extract().unwrap_or(false))
+            .map(|value| value.extract())
+            .transpose()?
             .unwrap_or(false);
 
         return Ok(OrderItem::Order(Order {
@@ -1192,6 +1267,7 @@ fn parse_compact_order_item(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
             size,
             reduce_only,
             iso,
+            iso_account: None,
             order_type: OrderType::Trigger {
                 is_market: true,
                 trigger_px: 0.0,
@@ -1258,7 +1334,8 @@ fn parse_compact_order_item(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
         let cancel_all = cancel_all_obj.downcast::<PyDict>()?;
         let symbols: Vec<String> = cancel_all
             .get_item("c")?
-            .map(|v| v.extract().unwrap_or_default())
+            .map(|value| value.extract())
+            .transpose()?
             .unwrap_or_default();
         return Ok(OrderItem::CancelAll(CancelAll::for_symbols(symbols)));
     }
@@ -1270,6 +1347,7 @@ fn parse_compact_order_item(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
 
 fn signed_to_py(py: Python<'_>, signed: &bulk_keychain::SignedTransaction) -> PyResult<PyObject> {
     let dict = PyDict::new(py);
+    dict.set_item("version", signed.version)?;
     dict.set_item(
         "actions",
         json_to_py(py, &serde_json::Value::Array(signed.actions.clone()))?,
@@ -1362,6 +1440,7 @@ fn compute_order_id(wincode_bytes: &[u8]) -> String {
 /// - Simplified shape: {"type": "order", ...}
 /// - Compact API shape: {"l": {...}} / {"m": {...}}
 ///
+/// Pass the resolved isolated lane address as `account` for an isolated order.
 /// Returns `None` for non-order actions (cancel/modify/cancel-all).
 #[pyfunction]
 #[pyo3(signature = (order, nonce, account))]
@@ -1382,6 +1461,7 @@ fn compute_order_id_from_order(
 
 fn prepared_to_py(py: Python<'_>, prepared: &PreparedMessage) -> PyResult<PyObject> {
     let dict = PyDict::new(py);
+    dict.set_item("version", prepared.version)?;
     // Raw bytes as Python bytes
     dict.set_item(
         "message_bytes",
@@ -1443,44 +1523,14 @@ fn py_prepare_order(
         .transpose()
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
-    // If on_fill is present, wrap the parent inline as the OnFill trigger.
-    let dict = order.downcast::<PyDict>().ok();
-    let on_fill_obj = dict
-        .as_ref()
-        .and_then(|d| d.get_item("on_fill").ok().flatten());
-
-    let prepared = if let Some(of_obj) = on_fill_obj {
-        let parent = parse_order_item(order)?;
-        let of_dict = of_obj.downcast::<PyDict>()?;
-        let raw_actions = of_dict
-            .get_item("actions")?
-            .ok_or_else(|| PyValueError::new_err("Missing on_fill.actions"))?;
-        let actions_list = raw_actions.downcast::<PyList>()?;
-        let consequents: PyResult<Vec<OrderItem>> =
-            actions_list.iter().map(|a| parse_order_item(&a)).collect();
-        let of_item = OrderItem::OnFill(OnFill {
-            trigger: Box::new(parent),
-            actions: consequents?,
-        });
-        prepare_message(
-            of_item,
-            signature_domain,
-            &account_pk,
-            signer_pk.as_ref(),
-            nonce,
-        )
-        .map_err(|e| PyValueError::new_err(e.to_string()))?
-    } else {
-        let order_item = parse_order_item(order)?;
-        prepare_message(
-            order_item,
-            signature_domain,
-            &account_pk,
-            signer_pk.as_ref(),
-            nonce,
-        )
-        .map_err(|e| PyValueError::new_err(e.to_string()))?
-    };
+    let prepared = prepare_message(
+        parse_order_item(order)?,
+        signature_domain,
+        &account_pk,
+        signer_pk.as_ref(),
+        nonce,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     Python::with_gil(|py| prepared_to_py(py, &prepared))
 }
