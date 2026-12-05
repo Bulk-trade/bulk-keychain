@@ -24,20 +24,32 @@ test('signPrepared enforces the signer network domain', () => {
   assert.equal(finalizePreparedTransaction(mainnet, signer.signBytes(mainnet.messageBytes)).nonce, '42');
 });
 
-test('finalization requires the V12 signing header and matching version', () => {
-  assert.throws(() => finalizePreparedTransaction({...prepared, version:11}, signature), /version/);
-  assert.throws(() => signer.signPrepared({...prepared, version:11}), /version/);
-  const v11Bytes = Buffer.from(prepared.messageBytes);
-  v11Bytes.writeUInt32LE(11);
-  const v11Signature = signer.signBytes(v11Bytes);
-  assert.throws(() => finalizePreparedTransaction({...prepared, messageBytes:v11Bytes}, v11Signature), /version/);
+test('outputs omit version and finalization rejects the old explicit header', () => {
+  assert.equal('version' in prepared, false);
+  assert.equal('version' in signer.signPrepared(prepared), false);
+  assert.equal('version' in finalizePreparedTransaction(prepared, signature), false);
+  const explicitVersion = Buffer.alloc(4);
+  explicitVersion.writeUInt32LE(12);
+  const oldBytes = Buffer.concat([explicitVersion, prepared.messageBytes]);
+  const oldPrepared = {...prepared, messageBytes:oldBytes};
+  assert.throws(() => signer.signPrepared(oldPrepared), /canonical SDK signing bytes/);
+  assert.throws(() => finalizePreparedTransaction(oldPrepared, signer.signBytes(oldBytes)), /canonical SDK signing bytes/);
+});
+
+test('oracle volume appears in the signed action', () => {
+  const price = {timestamp:3, asset:'BTC-USD', price:100};
+  const legacy = signer.signOraclePrices([price], '42');
+  const framed = signer.signOraclePrices([{...price, buyVolume:1.25, sellVolume:2.5}], '42');
+  assert.equal('bv' in JSON.parse(legacy.actions)[0].px, false);
+  assert.deepEqual(JSON.parse(framed.actions)[0].px, {t:3, c:'BTC-USD', px:100, bv:1.25, sv:2.5});
+  assert.notEqual(legacy.signature, framed.signature);
 });
 
 test('signing and finalization reject actions that differ from prepared bytes', () => {
   const actions = JSON.parse(prepared.actions);
   actions[0].l.px = 101;
   const changed = {...prepared, actions:JSON.stringify(actions)};
-  const error = /prepared actions do not match canonical V12 signing bytes/;
+  const error = /prepared actions do not match canonical SDK signing bytes/;
   assert.throws(() => signer.signPrepared(changed), error);
   assert.throws(() => finalizePreparedTransaction(changed, signature), error);
 });

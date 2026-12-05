@@ -50,7 +50,7 @@ pub struct WalletPreparedMessage {
     pub clear_sign_message: Option<String>,
 }
 
-/// Select a wallet encoding after checking the raw preparation's V12 bytes.
+/// Select a wallet encoding after checking the raw preparation's canonical signing bytes.
 /// Offchain rejects action shapes whose canonical text has not been verified.
 pub fn prepare_wallet_message(
     prepared: PreparedMessage,

@@ -42,7 +42,6 @@ await fetch('https://api.bulk.exchange/api/v1/order', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({
-    version: signed.version,
     actions: JSON.parse(signed.actions),
     nonce: signed.nonce,
     account: signed.account,
@@ -52,7 +51,7 @@ await fetch('https://api.bulk.exchange/api/v1/order', {
 });
 ```
 
-Keep `version` before `actions` when constructing the JSON body. The SDK reads it before decoding the actions.
+Submit the five transaction fields shown above. The SDK selects the signing schema from the actions and rejects a public `version` field.
 
 ## Python
 
@@ -81,7 +80,6 @@ import requests
 requests.post(
     'https://api.bulk.exchange/api/v1/order',
     json={
-        "version": signed["version"],
         "actions": signed["actions"],
         "nonce": signed["nonce"],
         "account": signed["account"],
@@ -118,7 +116,7 @@ let json = signed.to_json()?;
 | `sign(order)` | Sign a single order/cancel | `SignedTransaction` |
 | `signAll([orders])` | Sign multiple orders (each gets own tx, parallel) | `SignedTransaction[]` |
 | `signGroup([orders])` | Sign multiple orders atomically (one tx) | `SignedTransaction` |
-| `signOraclePrices([{ timestamp, asset, price }])` | Sign oracle `px` updates | `SignedTransaction` |
+| `signOraclePrices([{ timestamp, asset, price, buyVolume?, sellVolume? }])` | Sign oracle `px` updates with optional buyer and seller volumes | `SignedTransaction` |
 | `signPythOracle([{ timestamp, feedIndex, price, exponent }])` | Sign Pyth oracle `o` batch | `SignedTransaction` |
 | `signWhitelistFaucet(targetPubkey, whitelist)` | Sign whitelist faucet admin action | `SignedTransaction` |
 | `signApproveBuilderCode(toPubkey, fee)` | Approve a builder-code recipient (`abc`) | `SignedTransaction` |
@@ -393,7 +391,7 @@ When your backend/app holds the agent's private key in a `Signer`, you can sign 
 prepared message for a different trading account directly — no external wallet call
 needed. This covers the `account != signer` case where `signer` is the agent.
 
-`signPrepared` (`sign_prepared` in Python) rebuilds the V12 signing bytes from
+`signPrepared` (`sign_prepared` in Python) rebuilds the canonical signing bytes from
 the prepared actions, account, nonce, and network before using the key. It checks
 that the prepared signer and network match the configured signer. For lower-level
 use, `signBytes` / `sign_bytes` signs arbitrary bytes and returns a base58 signature.
@@ -689,7 +687,7 @@ Existing Bulk `prepareOrder` exports raw Bulk message bytes for offchain
 
 ## Finalizing external Bulk signatures
 
-Finalization rebuilds the canonical V12 signing bytes from the prepared actions,
+Finalization rebuilds the canonical signing bytes from the prepared actions,
 account, nonce, and network, then verifies the signature against the named signer.
 Malformed or mismatched preparations raise errors. Preserve optional order IDs
 from the original prepare output. Order IDs are outside the signed payload.
@@ -739,4 +737,4 @@ Python wrapper fields are `prepared`, `signature_mode`, `message_bytes` (bytes),
 `clear_sign_message`. Node uses an object; WASM uses a class with getters and retains
 its original preparation privately. Wrappers are language-specific, while the
 exact signing bytes match across bindings. Wallet preparation and finalization
-also check that the actions match the canonical V12 signing bytes.
+also check that the actions match the canonical signing bytes.

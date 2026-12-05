@@ -485,6 +485,8 @@ impl NativeSigner {
                 timestamp: o.timestamp as u64,
                 asset: o.asset,
                 price: o.price,
+                buy_volume: o.buy_volume.unwrap_or_default(),
+                sell_volume: o.sell_volume.unwrap_or_default(),
             })
             .collect();
         let nonce_val = parse_optional_nonce(nonce)?;
@@ -847,6 +849,8 @@ pub struct OraclePriceInput {
     pub timestamp: f64,
     pub asset: String,
     pub price: f64,
+    pub buy_volume: Option<f64>,
+    pub sell_volume: Option<f64>,
 }
 
 #[napi(object)]
@@ -862,8 +866,6 @@ pub struct PythOraclePriceInput {
 #[napi(object)]
 #[derive(Debug)]
 pub struct SignedTransactionOutput {
-    /// Transaction wire/signing schema.
-    pub version: u32,
     /// Actions JSON as string
     pub actions: String,
     /// Nonce
@@ -884,7 +886,6 @@ pub struct SignedTransactionOutput {
 impl From<bulk_keychain::SignedTransaction> for SignedTransactionOutput {
     fn from(tx: bulk_keychain::SignedTransaction) -> Self {
         Self {
-            version: tx.version,
             actions: serde_json::to_string(&tx.actions).unwrap_or_default(),
             nonce: tx.nonce.to_string(),
             account: tx.account,
@@ -1248,8 +1249,6 @@ pub struct CreateSubAccountOptions {
 /// Prepared message ready for external wallet signing
 #[napi(object)]
 pub struct PreparedMessageOutput {
-    /// Transaction wire/signing schema.
-    pub version: u32,
     /// Raw message bytes to sign (pass to wallet.signMessage())
     pub message_bytes: Buffer,
     /// Message as base58 string
@@ -1275,7 +1274,6 @@ pub struct PreparedMessageOutput {
 impl From<PreparedMessage> for PreparedMessageOutput {
     fn from(p: PreparedMessage) -> Self {
         Self {
-            version: p.version,
             message_bytes: Buffer::from(p.message_bytes.clone()),
             message_base58: p.message_base58(),
             message_base64: p.message_base64(),
@@ -1862,7 +1860,6 @@ impl TryFrom<PreparedMessageOutput> for PreparedMessage {
     type Error = Error;
     fn try_from(prepared: PreparedMessageOutput) -> Result<Self> {
         Ok(PreparedMessage {
-            version: prepared.version,
             message_bytes: prepared.message_bytes.to_vec(),
             actions: serde_json::from_str(&prepared.actions)
                 .map_err(|error| Error::from_reason(error.to_string()))?,

@@ -78,6 +78,8 @@ export interface OraclePriceInput {
   timestamp: number
   asset: string
   price: number
+  buyVolume?: number
+  sellVolume?: number
 }
 export interface PythOraclePriceInput {
   timestamp: number

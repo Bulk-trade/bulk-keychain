@@ -34,7 +34,7 @@ class FinalizationTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             signer.sign({"type": "cancel_all", "symbols": 1}, nonce=42)
 
-    def test_v12_version_precedes_actions_in_signed_output(self):
+    def test_exchange_outputs_omit_explicit_version(self):
         key = Keypair(bytes([1]) * 32)
         signer = Signer(key, "devnet")
         order = {
@@ -45,21 +45,26 @@ class FinalizationTests(unittest.TestCase):
             "size": 1.0,
         }
         prepared = prepare_order(order, "devnet", key.pubkey, nonce=42)
-        self.assertEqual(prepared["version"], 12)
+        self.assertNotIn("version", prepared)
 
         signature = signer.sign_bytes(prepared["message_bytes"])
-        prepared_without_version = prepared.copy()
-        del prepared_without_version["version"]
         transactions = (
             signer.sign(order, nonce=42),
             finalize_transaction(prepared, signature),
-            finalize_transaction(prepared_without_version, signature),
             signer.sign_prepared(prepared),
         )
         for transaction in transactions:
-            self.assertEqual(transaction["version"], 12)
-            fields = list(transaction)
-            self.assertLess(fields.index("version"), fields.index("actions"))
+            self.assertNotIn("version", transaction)
+            self.assertEqual(transaction["signature"], signature)
+
+    def test_oracle_volume_is_optional_and_signed(self):
+        signer = Signer(Keypair(bytes([1]) * 32), "devnet")
+        legacy = signer.sign_oracle_prices([(3, "BTC-USD", 100.0)], nonce=42)
+        framed = signer.sign_oracle_prices([(3, "BTC-USD", 100.0, 1.25, 2.5)], nonce=42)
+        self.assertNotIn("bv", legacy["actions"][0]["px"])
+        self.assertEqual(framed["actions"][0]["px"]["bv"], 1.25)
+        self.assertEqual(framed["actions"][0]["px"]["sv"], 2.5)
+        self.assertNotEqual(legacy["signature"], framed["signature"])
 
     def test_signature_and_metadata(self):
         key = Keypair(bytes([1]) * 32)
