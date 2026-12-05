@@ -11,17 +11,15 @@ pub(crate) fn canonical_message(prepared: &PreparedMessage) -> Result<String> {
         Some(3) => "devnet",
         _ => return Err(invalid("network domain")),
     };
-    let version_line = if prepared.version == 12 {
-        "Version: 12\n"
-    } else {
-        ""
-    };
+    let framed = prepared
+        .message_bytes
+        .starts_with(crate::sdk_compat::SCHEMA_6_PREFIX);
     let mut message = format!(
-        "Bulk Exchange Transaction\nNetwork: {network}\n{version_line}Account: {}\nNonce: {}\nActions: {}\nSignable-Hash: {}\n",
+        "Bulk Exchange Transaction\nNetwork: {network}\nAccount: {}\nNonce: {}\nActions: {}\nSignable-Hash: {}\n",
         prepared.account, prepared.nonce, prepared.actions.len(), hex::encode(Sha256::digest(&prepared.message_bytes))
     );
     for (index, action) in prepared.actions.iter().enumerate() {
-        writeln!(message, "[{index}] {}", action_line(action, 0)?).expect("String write");
+        writeln!(message, "[{index}] {}", action_line(action, 0, framed)?).expect("String write");
     }
     Ok(message)
 }
@@ -89,7 +87,7 @@ fn optional_slippage(body: &Value, key: &str, label: &str) -> Result<String> {
     }
 }
 
-fn action_line(action: &Value, depth: usize) -> Result<String> {
+fn action_line(action: &Value, depth: usize, framed: bool) -> Result<String> {
     if depth > 32 {
         return Err(invalid("action nesting"));
     }
@@ -193,7 +191,7 @@ fn action_line(action: &Value, depth: usize) -> Result<String> {
                 .as_array()
                 .ok_or_else(|| invalid("actions"))?;
             for action in actions {
-                action_line(action, depth + 1)?;
+                action_line(action, depth + 1, framed)?;
             }
             Ok(format!(
                 "Trigger {} {} thresh={} nested={}",
@@ -255,7 +253,7 @@ fn action_line(action: &Value, depth: usize) -> Result<String> {
             text(body, "name")?
         )),
         "transfer" => Ok(format!(
-            "Transfer {} from={} to={} amt={:.8} symbol={}",
+            "Transfer {} from={} to={} amt={:.8}{}",
             match text(body, "k")? {
                 "internal" => "Internal",
                 "external" => "External",
@@ -264,10 +262,11 @@ fn action_line(action: &Value, depth: usize) -> Result<String> {
             text(body, "from")?,
             text(body, "to")?,
             number(&body["marginAmount"])?,
-            body.get("symbol")
-                .and_then(Value::as_str)
-                .map(|symbol| format!("Some({symbol:?})"))
-                .unwrap_or_else(|| "None".to_string())
+            if framed {
+                format!(" symbol={:?}", body.get("symbol").and_then(Value::as_str))
+            } else {
+                String::new()
+            }
         )),
         "abc" => Ok(format!(
             "ApproveCommissionFee to={} max_fee={}",
@@ -296,7 +295,6 @@ mod tests {
             serde_json::from_str(include_str!("../tests/fixtures/clear_sign_sdk.json")).unwrap();
         for vector in fixtures["vectors"].as_array().unwrap() {
             let prepared = PreparedMessage {
-                version: 12,
                 message_bytes: hex::decode(vector["message_hex"].as_str().unwrap()).unwrap(),
                 actions: serde_json::from_value(vector["actions"].clone()).unwrap(),
                 account: "11111111111111111111111111111111".into(),
@@ -306,8 +304,11 @@ mod tests {
                 order_ids: None,
             };
             assert_eq!(
-                canonical_message(&prepared).unwrap(),
-                vector["canonical_text"].as_str().unwrap(),
+                crate::prepare_wallet_message(prepared, crate::WalletSignatureMode::Offchain)
+                    .unwrap()
+                    .clear_sign_message
+                    .as_deref(),
+                vector["canonical_text"].as_str(),
                 "{}",
                 vector["actions"]
             );
@@ -326,7 +327,7 @@ mod tests {
             serde_json::json!({"m": {"c":"BTC-USD", "b":true, "sz":"NaN", "r":false}}),
         ] {
             assert!(matches!(
-                action_line(&action, 0),
+                action_line(&action, 0, false),
                 Err(Error::SigningFailed(_))
             ));
         }

@@ -470,7 +470,10 @@ impl WasmSigner {
             .map(|o| OraclePrice {
                 timestamp: o.timestamp,
                 asset: o.asset,
-                price: o.price,
+                // Match compact JS input and JSON.stringify, which both turn -0 into +0.
+                price: o.price + 0.0,
+                buy_volume: o.buy_volume + 0.0,
+                sell_volume: o.sell_volume + 0.0,
             })
             .collect();
         let nonce_val = parse_optional_nonce(nonce)?;
@@ -1043,6 +1046,10 @@ struct OraclePriceInput {
     timestamp: u64,
     asset: String,
     price: f64,
+    #[serde(default)]
+    buy_volume: f64,
+    #[serde(default)]
+    sell_volume: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1698,6 +1705,8 @@ fn parse_action_value(value: JsonValue) -> Result<Action, JsError> {
                     timestamp: json_u64(p, "t", None)?,
                     asset: json_str(p, "c")?.to_string(),
                     price: json_f64(p, "px")?,
+                    buy_volume: p.get("bv").map_or(Ok(0.0), |_| json_f64(p, "bv"))?,
+                    sell_volume: p.get("sv").map_or(Ok(0.0), |_| json_f64(p, "sv"))?,
                 }],
             })
         }

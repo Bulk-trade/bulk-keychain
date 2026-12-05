@@ -36,7 +36,7 @@ test('wallet preparation, signing and finalization check the underlying actions'
   const actions = JSON.parse(raw.actions);
   actions[0].l.px = 101;
   const changed = {...raw, actions:JSON.stringify(actions)};
-  const error = /prepared actions do not match canonical V12 signing bytes/;
+  const error = /prepared actions do not match canonical SDK signing bytes/;
   for (const mode of ['raw', 'base58', 'offchain']) {
     const wallet = n.prepareWalletMessage(raw, mode);
     const signature = signer.signBytes(wallet.messageBytes);

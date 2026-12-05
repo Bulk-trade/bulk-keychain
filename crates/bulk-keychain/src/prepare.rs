@@ -14,8 +14,6 @@ const PARALLEL_THRESHOLD: usize = 10;
 /// Prepared message for external signing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreparedMessage {
-    /// Transaction wire/signing schema.
-    pub version: u32,
     /// Raw canonical BULK-SDK message bytes to sign.
     #[serde(with = "serde_bytes")]
     pub message_bytes: Vec<u8>,
@@ -130,7 +128,6 @@ pub fn prepare_actions(
     };
 
     Ok(PreparedMessage {
-        version: crate::sdk_compat::SIGNING_VERSION,
         message_bytes,
         order_id,
         order_ids,
@@ -429,7 +426,6 @@ pub fn prepare_action(
     let order_ids = compute_action_order_ids(action, nonce, account);
 
     Ok(PreparedMessage {
-        version: crate::sdk_compat::SIGNING_VERSION,
         message_bytes,
         order_id,
         order_ids,
@@ -542,7 +538,6 @@ fn prepare_single_item(
     let actions = action_to_json(&action)?;
 
     Ok(PreparedMessage {
-        version: crate::sdk_compat::SIGNING_VERSION,
         message_bytes,
         order_id,
         order_ids: None,
@@ -553,7 +548,7 @@ fn prepare_single_item(
     })
 }
 
-/// Finalize after checking the canonical V12 bytes and verifying the named signer.
+/// Finalize after checking the canonical SDK bytes and verifying the named signer.
 pub fn finalize_transaction(
     prepared: PreparedMessage,
     signature: &str,
@@ -566,15 +561,7 @@ pub(crate) fn validate_prepared_message(prepared: &PreparedMessage) -> Result<Si
     if prepared.actions.is_empty() {
         return Err(Error::EmptyOrders);
     }
-    let body = prepared
-        .message_bytes
-        .strip_prefix(&crate::sdk_compat::SIGNING_VERSION.to_le_bytes())
-        .filter(|_| prepared.version == crate::sdk_compat::SIGNING_VERSION)
-        .ok_or_else(|| {
-            Error::SigningFailed(
-                "prepared transaction version does not match V12 signing bytes".into(),
-            )
-        })?;
+    let body = &prepared.message_bytes;
     let account = Pubkey::from_base58(&prepared.account)?;
     let suffix = body
         .len()
@@ -606,7 +593,7 @@ pub(crate) fn validate_prepared_message(prepared: &PreparedMessage) -> Result<Si
     )?;
     if canonical != prepared.message_bytes {
         return Err(Error::SigningFailed(
-            "prepared actions do not match canonical V12 signing bytes".into(),
+            "prepared actions do not match canonical SDK signing bytes".into(),
         ));
     }
     Ok(domain)
@@ -642,7 +629,6 @@ pub(crate) fn finalize_with_message(
             )
         })?;
     Ok(SignedTransaction {
-        version: prepared.version,
         actions: prepared.actions,
         nonce: prepared.nonce,
         account: prepared.account,
@@ -712,13 +698,12 @@ pub(crate) fn action_to_json(action: &Action) -> Result<Vec<serde_json::Value>> 
         Action::Oracle { oracles } => Ok(oracles
             .iter()
             .map(|o| {
-                json!({
-                    "px": {
-                        "t": o.timestamp,
-                        "c": o.asset,
-                        "px": o.price
-                    }
-                })
+                let mut price = json!({ "t": o.timestamp, "c": o.asset, "px": o.price });
+                if o.buy_volume.to_bits() != 0 || o.sell_volume.to_bits() != 0 {
+                    price["bv"] = json!(o.buy_volume);
+                    price["sv"] = json!(o.sell_volume);
+                }
+                json!({ "px": price })
             })
             .collect()),
         Action::PythOracle { oracles } => {
@@ -1038,7 +1023,7 @@ mod tests {
         assert_eq!(
             hex::encode(&prepared.message_bytes),
             concat!(
-                "0c000000010000000000000002000000",
+                "010000000000000002000000",
                 "0909090909090909090909090909090909090909090909090909090909090909",
                 "07000000000000004254432d55534401e1f505000000002a00000000000000",
                 "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f61803"

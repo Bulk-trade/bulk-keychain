@@ -38,7 +38,6 @@ import requests
 response = requests.post(
     "https://api.bulk.exchange/api/v1/order",
     json={
-        "version": signed["version"],
         "actions": signed["actions"],
         "nonce": signed["nonce"],
         "account": signed["account"],
@@ -48,7 +47,7 @@ response = requests.post(
 )
 ```
 
-Keep `version` before `actions` when constructing the JSON body. The SDK reads it before decoding the actions.
+Submit the five transaction fields shown above. The SDK selects the signing schema from the actions and rejects a public `version` field.
 
 ## Order Types
 
@@ -175,7 +174,7 @@ signed_list = signer.sign_all(orders, base_nonce=None)
 ```
 
 Tuple formats:
-- `sign_oracle_prices`: `(timestamp, asset, price)`
+- `sign_oracle_prices` accepts `(timestamp, asset, price)` or `(timestamp, asset, price, buy_volume, sell_volume)`.
 - `sign_pyth_oracle`: `(timestamp, feed_index, price, exponent)`
 
 ### Utilities

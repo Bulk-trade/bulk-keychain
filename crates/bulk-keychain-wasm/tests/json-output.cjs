@@ -12,6 +12,7 @@ const fixtures = [];
 function roundtrip(name, transaction) {
   const parsed = JSON.parse(JSON.stringify(transaction));
   assert.deepEqual(parsed.actions, transaction.actions);
+  assert.equal('version' in parsed, false);
   assert.equal(parsed.nonce, nonce);
   assert.equal(typeof parsed.nonce, 'string');
   assert.equal(Object.getPrototypeOf(parsed.actions[0]), Object.prototype);
@@ -19,6 +20,21 @@ function roundtrip(name, transaction) {
   fixtures.push({name, transaction:parsed});
   return parsed;
 }
+test('oracle volume selects schema 6 through typed and compact inputs', () => {
+  const opts = {signatureDomain:'devnet',account:key.pubkey,nonce};
+  const price = {timestamp:3n,asset:'BTC-USD',price:100};
+  const legacy = signer.signOraclePrices([price], nonce);
+  const framed = signer.signOraclePrices([{...price,buyVolume:1.25,sellVolume:2.5}], nonce);
+  const prepared = w.prepareActionGroup([{px:{t:3,c:'BTC-USD',px:100,bv:1.25,sv:2.5}}], opts);
+  assert.equal('bv' in legacy.actions[0].px, false);
+  assert.deepEqual(framed.actions, prepared.actions);
+  assert.equal(signer.signPrepared(prepared).signature, framed.signature);
+
+  const zeroVolume = signer.signOraclePrices([{...price,buyVolume:-0,sellVolume:2.5}], nonce);
+  const compactZero = w.prepareActionGroup([{px:{t:3,c:'BTC-USD',px:100,bv:-0,sv:2.5}}], opts);
+  assert.equal(signer.signPrepared(compactZero).signature, zeroVolume.signature);
+  assert.deepEqual(JSON.parse(JSON.stringify(zeroVolume)).actions, zeroVolume.actions);
+});
 test('signed, grouped and finalized actions serialize as JSON objects', () => {
   assert.equal(roundtrip('limit', signer.sign(order, nonce)).actions[0].l.c, 'BTC-USD');
   roundtrip('group', signer.signGroup([order, market], nonce));

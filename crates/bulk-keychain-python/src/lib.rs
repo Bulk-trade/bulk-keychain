@@ -16,6 +16,12 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
+#[derive(FromPyObject)]
+enum OraclePriceInput {
+    WithVolume((u64, String, f64, f64, f64)),
+    PriceOnly((u64, String, f64)),
+}
+
 #[inline]
 fn parse_signature_domain(value: &str) -> PyResult<SignatureDomain> {
     value
@@ -421,15 +427,25 @@ impl PySigner {
     #[pyo3(signature = (oracles, nonce=None))]
     fn sign_oracle_prices(
         &mut self,
-        oracles: Vec<(u64, String, f64)>,
+        oracles: Vec<OraclePriceInput>,
         nonce: Option<u64>,
     ) -> PyResult<PyObject> {
         let oracle_prices: Vec<OraclePrice> = oracles
             .into_iter()
-            .map(|(timestamp, asset, price)| OraclePrice {
-                timestamp,
-                asset,
-                price,
+            .map(|input| {
+                let (timestamp, asset, price, buy_volume, sell_volume) = match input {
+                    OraclePriceInput::WithVolume(entry) => entry,
+                    OraclePriceInput::PriceOnly((timestamp, asset, price)) => {
+                        (timestamp, asset, price, 0.0, 0.0)
+                    }
+                };
+                OraclePrice {
+                    timestamp,
+                    asset,
+                    price,
+                    buy_volume,
+                    sell_volume,
+                }
             })
             .collect();
 
@@ -1347,7 +1363,6 @@ fn parse_compact_order_item(dict: &Bound<'_, PyDict>) -> PyResult<OrderItem> {
 
 fn signed_to_py(py: Python<'_>, signed: &bulk_keychain::SignedTransaction) -> PyResult<PyObject> {
     let dict = PyDict::new(py);
-    dict.set_item("version", signed.version)?;
     dict.set_item(
         "actions",
         json_to_py(py, &serde_json::Value::Array(signed.actions.clone()))?,
@@ -1461,7 +1476,6 @@ fn compute_order_id_from_order(
 
 fn prepared_to_py(py: Python<'_>, prepared: &PreparedMessage) -> PyResult<PyObject> {
     let dict = PyDict::new(py);
-    dict.set_item("version", prepared.version)?;
     // Raw bytes as Python bytes
     dict.set_item(
         "message_bytes",
@@ -2066,11 +2080,6 @@ fn prepared_from_py(prepared: &Bound<'_, PyDict>) -> PyResult<PreparedMessage> {
         )?
         .extract()?;
     let prepared = PreparedMessage {
-        version: prepared
-            .get_item("version")?
-            .map(|value| value.extract())
-            .transpose()?
-            .unwrap_or(12),
         message_bytes: prepared
             .get_item("message_bytes")?
             .ok_or_else(|| PyValueError::new_err("Missing 'message_bytes'"))?

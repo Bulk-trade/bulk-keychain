@@ -179,7 +179,6 @@ impl Signer {
         let actions = self.action_to_json(action)?;
 
         Ok(SignedTransaction {
-            version: crate::sdk_compat::SIGNING_VERSION,
             actions,
             nonce,
             account: account.to_base58(),
@@ -268,7 +267,6 @@ impl Signer {
         let actions = self.action_to_json(&action)?;
 
         Ok(SignedTransaction {
-            version: crate::sdk_compat::SIGNING_VERSION,
             actions,
             nonce,
             account: account.to_base58(),
@@ -660,7 +658,6 @@ impl Signer {
         let actions = self.action_to_json(&action)?;
 
         Ok(SignedTransaction {
-            version: crate::sdk_compat::SIGNING_VERSION,
             actions,
             nonce,
             account: account.to_base58(),
@@ -743,18 +740,7 @@ impl Signer {
                 }
                 Ok(vec![json!({ "updateUserSettings": { "m": leverage } })])
             }
-            Action::Oracle { oracles } => Ok(oracles
-                .iter()
-                .map(|o| {
-                    json!({
-                        "px": {
-                            "t": o.timestamp,
-                            "c": o.asset,
-                            "px": o.price
-                        }
-                    })
-                })
-                .collect()),
+            Action::Oracle { .. } => crate::prepare::action_to_json(action),
             Action::PythOracle { oracles } => {
                 let entries: Vec<_> = oracles
                     .iter()
@@ -900,7 +886,7 @@ mod tests {
         // SDK V12 Raw signature for this transaction.
         assert_eq!(
             signed.signature,
-            "3VqsL6bFWeHgJJnJoAtQHfCxKKph69YFn2EhkQhPYPF5AFVxbZUyfBYSm9nrFDM8PPwa9htobSJ6uL5wKr8Urrvd"
+            "4nuPdU8aTx72tDQafJ6WyWg341Ens3LHVmYURsLhLEZWkdKfGV5NSj12x7hM5wBWdGhyhFh9d8JADTgu8qhQ8qho"
         );
         let mod_obj = signed.actions[0].get("mod").unwrap();
         assert!(mod_obj.get("c").is_some());
@@ -989,6 +975,8 @@ mod tests {
                     timestamp: 1704067200000000000,
                     asset: "BTC".to_string(),
                     price: 102500.0,
+                    buy_volume: 0.0,
+                    sell_volume: 0.0,
                 }],
                 Some(1234567890),
             )

@@ -8,7 +8,33 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const SCALE: f64 = 1e8;
-pub(crate) const SIGNING_VERSION: u32 = 12;
+pub(crate) const SCHEMA_6_PREFIX: &[u8; 21] = b"\xff\xff\xff\xff\xff\xff\xff\xffbulk-actions\x06";
+
+// The SDK selects the highest schema required anywhere in the action tree.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+enum SigningLayout {
+    #[default]
+    Legacy,
+    LegacyEmbedded,
+    Slippage,
+    BuilderCodes,
+    Conditional,
+    LiquidatorConfig,
+    Framed,
+}
+
+impl SigningLayout {
+    fn prefix(self) -> &'static [u8] {
+        match self {
+            Self::Legacy | Self::LegacyEmbedded => &[],
+            Self::Slippage => b"\xff\xff\xff\xff\xff\xff\xff\xffbulk-actions\x02",
+            Self::BuilderCodes => b"\xff\xff\xff\xff\xff\xff\xff\xffbulk-actions\x03",
+            Self::Conditional => b"\xff\xff\xff\xff\xff\xff\xff\xffbulk-actions\x04",
+            Self::LiquidatorConfig => b"\xff\xff\xff\xff\xff\xff\xff\xffbulk-actions\x05",
+            Self::Framed => SCHEMA_6_PREFIX,
+        }
+    }
+}
 
 mod serde_hash {
     use super::*;
@@ -232,6 +258,8 @@ struct TxMarketOrder {
     commission: Option<TxCommission>,
     #[serde(default, deserialize_with = "deserialize_optional_number")]
     slippage: Option<f64>,
+    #[serde(skip)]
+    layout: SigningLayout,
 }
 
 impl Serialize for TxMarketOrder {
@@ -254,14 +282,22 @@ impl Serialize for TxMarketOrder {
             }
             state.end()
         } else {
-            let mut tuple = serializer.serialize_tuple(7)?;
+            let include_commission = self.layout != SigningLayout::Legacy;
+            let include_slippage = self.layout >= SigningLayout::Slippage;
+            let mut tuple = serializer.serialize_tuple(
+                5 + usize::from(include_commission) + usize::from(include_slippage),
+            )?;
             tuple.serialize_element(&self.symbol)?;
             tuple.serialize_element(&self.is_buy)?;
             tuple.serialize_element(&SafeF64(self.size))?;
             tuple.serialize_element(&self.reduce_only)?;
             tuple.serialize_element(&self.iso)?;
-            tuple.serialize_element(&self.commission)?;
-            tuple.serialize_element(&self.slippage.map(SafeF64))?;
+            if include_commission {
+                tuple.serialize_element(&self.commission)?;
+            }
+            if include_slippage {
+                tuple.serialize_element(&self.slippage.map(SafeF64))?;
+            }
             tuple.end()
         }
     }
@@ -289,11 +325,15 @@ struct TxLimitOrder {
         deserialize_with = "deserialize_builder_code"
     )]
     commission: Option<TxCommission>,
+    #[serde(skip)]
+    layout: SigningLayout,
 }
 
 impl Serialize for TxLimitOrder {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("TxLimitOrder", 8)?;
+        let include_commission = self.layout != SigningLayout::Legacy;
+        let mut state =
+            serializer.serialize_struct("TxLimitOrder", 7 + usize::from(include_commission))?;
         state.serialize_field("c", &self.symbol)?;
         state.serialize_field("b", &self.is_buy)?;
         state.serialize_field("px", &SafeF64(self.price))?;
@@ -301,7 +341,9 @@ impl Serialize for TxLimitOrder {
         state.serialize_field("tif", &self.tif)?;
         state.serialize_field("r", &self.reduce_only)?;
         state.serialize_field("i", &self.iso)?;
-        state.serialize_field("commission", &self.commission)?;
+        if include_commission {
+            state.serialize_field("commission", &self.commission)?;
+        }
         state.end()
     }
 }
@@ -372,7 +414,7 @@ struct TxCancelAll {
     symbols: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TxPrice {
     #[serde(rename = "t")]
@@ -381,6 +423,26 @@ struct TxPrice {
     asset: String,
     #[serde(rename = "px")]
     price: f64,
+    #[serde(rename = "bv", default)]
+    buy_volume: f64,
+    #[serde(rename = "sv", default)]
+    sell_volume: f64,
+    #[serde(skip)]
+    framed: bool,
+}
+
+impl Serialize for TxPrice {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut tuple = serializer.serialize_tuple(if self.framed { 5 } else { 3 })?;
+        tuple.serialize_element(&self.timestamp)?;
+        tuple.serialize_element(&self.asset)?;
+        tuple.serialize_element(&self.price)?;
+        if self.framed {
+            tuple.serialize_element(&self.buy_volume)?;
+            tuple.serialize_element(&self.sell_volume)?;
+        }
+        tuple.end()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -708,16 +770,20 @@ struct TxTransfer {
     #[serde(rename = "marginAmount")]
     margin_amount: f64,
     symbol: Option<String>,
+    #[serde(skip)]
+    framed: bool,
 }
 
 impl Serialize for TxTransfer {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut tuple = serializer.serialize_tuple(5)?;
+        let mut tuple = serializer.serialize_tuple(if self.framed { 5 } else { 4 })?;
         tuple.serialize_element(&self.kind)?;
         tuple.serialize_element(&SdkPubkey(&self.from))?;
         tuple.serialize_element(&SdkPubkey(&self.to))?;
         tuple.serialize_element(&self.margin_amount)?;
-        tuple.serialize_element(&self.symbol)?;
+        if self.framed {
+            tuple.serialize_element(&self.symbol)?;
+        }
         tuple.end()
     }
 }
@@ -967,6 +1033,7 @@ fn order_item_to_tx_action(item: &OrderItem) -> Result<TxAction> {
                 reduce_only: order.reduce_only,
                 iso: order.iso,
                 commission: order.commission.map(TxCommission::try_from).transpose()?,
+                layout: SigningLayout::Legacy,
             })),
             OrderType::Trigger {
                 is_market,
@@ -985,6 +1052,7 @@ fn order_item_to_tx_action(item: &OrderItem) -> Result<TxAction> {
                     iso: order.iso,
                     commission: order.commission.map(TxCommission::try_from).transpose()?,
                     slippage: order.slippage,
+                    layout: SigningLayout::Legacy,
                 }))
             }
         },
@@ -1083,16 +1151,27 @@ fn order_item_to_tx_action(item: &OrderItem) -> Result<TxAction> {
 fn action_to_tx_actions(action: &Action) -> Result<Vec<TxAction>> {
     match action {
         Action::Order { orders } => orders.iter().map(order_item_to_tx_action).collect(),
-        Action::Oracle { oracles } => Ok(oracles
+        Action::Oracle { oracles } => oracles
             .iter()
             .map(|oracle| {
-                TxAction::Price(TxPrice {
+                if ![oracle.price, oracle.buy_volume, oracle.sell_volume]
+                    .into_iter()
+                    .all(f64::is_finite)
+                {
+                    return Err(Error::InvalidOrder(
+                        "oracle price and volume must be finite".into(),
+                    ));
+                }
+                Ok(TxAction::Price(TxPrice {
                     timestamp: oracle.timestamp,
                     asset: oracle.asset.clone(),
                     price: oracle.price,
-                })
+                    buy_volume: oracle.buy_volume,
+                    sell_volume: oracle.sell_volume,
+                    framed: false,
+                }))
             })
-            .collect()),
+            .collect(),
         Action::PythOracle { oracles } => Ok(vec![TxAction::PythOracle(TxPythOracle {
             oracles: oracles
                 .iter()
@@ -1150,6 +1229,7 @@ fn action_to_tx_actions(action: &Action) -> Result<Vec<TxAction>> {
             to: transfer.to,
             margin_amount: transfer.margin_amount,
             symbol: transfer.symbol.clone(),
+            framed: false,
         })]),
         Action::Withdraw(_) | Action::WithdrawLockRecover(_) => Err(Error::LegacyWithdrawal),
         Action::CreateMultisig(action) => Ok(vec![TxAction::CreateMultisig(TxCreateMultisig {
@@ -1259,28 +1339,28 @@ pub(crate) fn serialize_actions_for_sdk_signing(
     for action in actions {
         tx_actions.extend(action_to_tx_actions(action)?);
     }
-    serialize_tx_actions_for_sdk_signing(&tx_actions, signature_domain, nonce, account, out)
+    serialize_tx_actions_for_sdk_signing(&mut tx_actions, signature_domain, nonce, account, out)
 }
 
-/// Reconstruct V12 signing bytes from the compact action JSON returned by preparation.
+/// Reconstruct SDK signing bytes from the compact action JSON returned by preparation.
 pub(crate) fn serialize_prepared_actions(
     actions: &[serde_json::Value],
     signature_domain: SignatureDomain,
     nonce: u64,
     account: &Pubkey,
 ) -> Result<Vec<u8>> {
-    let actions = actions
+    let mut actions = actions
         .iter()
         .map(TxAction::deserialize)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|error| Error::SigningFailed(format!("invalid prepared action: {error}")))?;
     let mut out = Vec::new();
-    serialize_tx_actions_for_sdk_signing(&actions, signature_domain, nonce, account, &mut out)?;
+    serialize_tx_actions_for_sdk_signing(&mut actions, signature_domain, nonce, account, &mut out)?;
     Ok(out)
 }
 
 fn serialize_tx_actions_for_sdk_signing(
-    actions: &[TxAction],
+    actions: &mut [TxAction],
     signature_domain: SignatureDomain,
     nonce: u64,
     account: &Pubkey,
@@ -1290,13 +1370,88 @@ fn serialize_tx_actions_for_sdk_signing(
         return Err(Error::EmptyOrders);
     }
 
+    let layout = required_layout(actions);
+    for action in actions.iter_mut() {
+        apply_layout(action, layout)?;
+    }
     out.clear();
-    out.extend_from_slice(&SIGNING_VERSION.to_le_bytes());
+    out.extend_from_slice(layout.prefix());
     bincode::serialize_into(&mut *out, actions)
         .map_err(|e| Error::SerializationError(e.to_string()))?;
     out.extend_from_slice(&nonce.to_le_bytes());
     out.extend_from_slice(account.as_bytes());
     out.push(signature_domain as u8);
+    Ok(())
+}
+
+fn required_layout(actions: &[TxAction]) -> SigningLayout {
+    use SigningLayout::*;
+    let mut layout = Legacy;
+    for action in actions {
+        layout = layout.max(match action {
+            TxAction::TriggerBasket(trigger) => required_layout(&trigger.actions),
+            TxAction::OnFill(on_fill) => required_layout(std::slice::from_ref(&*on_fill.trigger))
+                .max(required_layout(&on_fill.actions)),
+            TxAction::MultisigPropose(proposal) => required_layout(&proposal.actions),
+            TxAction::Transfer(transfer) if transfer.symbol.is_some() => Framed,
+            TxAction::Price(price)
+                if price.buy_volume.to_bits() != 0 || price.sell_volume.to_bits() != 0 =>
+            {
+                Framed
+            }
+            TxAction::UpdateLiquidatorConfig(_) => LiquidatorConfig,
+            TxAction::Stop(_)
+            | TxAction::TakeProfit(_)
+            | TxAction::RangeOco(_)
+            | TxAction::TrailingStop(_) => Conditional,
+            TxAction::MarketOrder(order) if order.commission.is_some() => BuilderCodes,
+            TxAction::LimitOrder(order) if order.commission.is_some() => BuilderCodes,
+            TxAction::MarketOrder(order) if order.slippage.is_some() => Slippage,
+            _ => Legacy,
+        });
+        if layout == Framed {
+            break;
+        }
+    }
+    layout
+}
+
+fn apply_layout(action: &mut TxAction, layout: SigningLayout) -> Result<()> {
+    match action {
+        TxAction::MarketOrder(order) => order.layout = layout,
+        TxAction::LimitOrder(order) => order.layout = layout,
+        TxAction::Transfer(transfer) => transfer.framed = layout == SigningLayout::Framed,
+        TxAction::Price(price) => price.framed = layout == SigningLayout::Framed,
+        TxAction::TriggerBasket(trigger) => {
+            for action in &mut trigger.actions {
+                apply_layout(action, layout)?;
+            }
+        }
+        TxAction::OnFill(on_fill) => {
+            apply_layout(&mut on_fill.trigger, layout)?;
+            for action in &mut on_fill.actions {
+                apply_layout(action, layout)?;
+            }
+        }
+        TxAction::MultisigPropose(proposal) => {
+            // Legacy proposals use the old persisted order layout for all descendants.
+            let layout = layout.max(SigningLayout::LegacyEmbedded);
+            for action in &mut proposal.actions {
+                apply_layout(action, layout)?;
+            }
+        }
+        TxAction::Cancel(cancel) if cancel.symbol == "*" => {
+            return Err(Error::InvalidOrder(
+                "cancel requires a market symbol".into(),
+            ));
+        }
+        TxAction::CancelAll(cancel) if cancel.symbols.iter().any(|symbol| symbol == "*") => {
+            return Err(Error::InvalidOrder(
+                "cancel-all uses an empty symbol list for all markets".into(),
+            ));
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -1397,7 +1552,7 @@ mod tests {
     }
 
     #[test]
-    fn transfers_use_v12_and_bind_the_iso_symbol() {
+    fn only_iso_transfers_require_framing_and_bind_the_symbol() {
         let account = Pubkey::from_bytes([0xa5; 32]);
         let recipient = Pubkey::from_bytes([0xb6; 32]);
         let nonce = 42;
@@ -1423,21 +1578,91 @@ mod tests {
         )
         .unwrap();
 
-        assert!(plain_bytes.starts_with(&12u32.to_le_bytes()));
-        assert!(iso_bytes.starts_with(&12u32.to_le_bytes()));
+        assert!(plain_bytes.starts_with(&1u64.to_le_bytes()));
+        assert!(iso_bytes.starts_with(SCHEMA_6_PREFIX));
         assert_ne!(plain_bytes, iso_bytes);
-        // V12 serializes an explicit Option tag even when the ISO symbol is absent.
-        assert_eq!(plain_bytes[plain_bytes.len() - 41 - 1], 0);
+        let expected_added_bytes = SCHEMA_6_PREFIX.len() + 1 + 8 + "BTC-USD".len();
+        assert_eq!(iso_bytes.len(), plain_bytes.len() + expected_added_bytes);
         assert_eq!(iso_bytes[iso_bytes.len() - 41 - 1 - 8 - "BTC-USD".len()], 1);
+    }
+
+    #[test]
+    fn negative_zero_oracle_volume_selects_framed_signing_for_the_whole_batch() {
+        let account = Pubkey::from_bytes([0; 32]);
+        let price = |buy_volume| Action::Oracle {
+            oracles: vec![OraclePrice {
+                timestamp: 3,
+                asset: "BTC-USD".into(),
+                price: 100.0,
+                buy_volume,
+                sell_volume: 0.0,
+            }],
+        };
+        let transfer = Action::Transfer(Transfer::internal(
+            Pubkey::from_bytes([1; 32]),
+            account,
+            10.0,
+        ));
+        let prepare = |buy_volume| {
+            crate::prepare_actions(
+                vec![price(buy_volume), transfer.clone()],
+                SignatureDomain::Devnet,
+                &account,
+                None,
+                Some(42),
+            )
+            .unwrap()
+        };
+        let legacy = prepare(0.0);
+        assert!(legacy.actions[0]["px"].get("bv").is_none());
+        assert!(legacy.message_bytes.starts_with(&2u64.to_le_bytes()));
+
+        let framed = prepare(-0.0);
+        let wallet =
+            crate::prepare_wallet_message(framed, crate::WalletSignatureMode::Raw).unwrap();
+        assert!(wallet.prepared.actions[0]["px"]["bv"]
+            .as_f64()
+            .unwrap()
+            .is_sign_negative());
+        // SDK V12 f538cc1d frames both actions and includes the plain transfer's symbol option.
+        assert_eq!(
+            hex::encode(wallet.message_bytes),
+            concat!(
+                "ffffffffffffffff62756c6b2d616374696f6e730602000000000000000b00000003000000000000",
+                "0007000000000000004254432d555344000000000000594000000000000000800000000000000000",
+                "1d000000000000000101010101010101010101010101010101010101010101010101010101010101",
+                "00000000000000000000000000000000000000000000000000000000000000000000000000002440",
+                "002a0000000000000000000000000000000000000000000000000000000000000000000000000000",
+                "0003"
+            )
+        );
+    }
+
+    #[test]
+    fn cancels_require_market_symbols_or_an_empty_cancel_all_list() {
+        let account = Pubkey::from_bytes([1; 32]);
+        let prepare =
+            |item| crate::prepare_message(item, SignatureDomain::Devnet, &account, None, Some(42));
+        assert!(matches!(
+            prepare(Cancel::new("*", Hash::from_bytes([9; 32])).into()),
+            Err(Error::InvalidOrder(_))
+        ));
+        assert!(matches!(
+            prepare(CancelAll::for_symbols(vec!["BTC-USD".into(), "*".into()]).into()),
+            Err(Error::InvalidOrder(_))
+        ));
+        assert_eq!(
+            prepare(CancelAll::all().into()).unwrap().actions,
+            vec![serde_json::json!({"cxa":{"c":[]}})]
+        );
     }
 
     #[test]
     fn sdk_signable_bytes_end_with_the_selected_network_domain() {
         let account = Pubkey::from_bytes([0xa5; 32]);
         let action = Action::Faucet(Faucet::new(account));
-        let mut canonical_without_domain = 12u32.to_le_bytes().to_vec();
-        canonical_without_domain
-            .extend(bincode::serialize(&action_to_tx_actions(&action).unwrap()).unwrap());
+        let mut canonical_without_domain =
+            bincode::serialize(&action_to_tx_actions(&action).unwrap()).unwrap();
         canonical_without_domain.extend_from_slice(&7u64.to_le_bytes());
         canonical_without_domain.extend_from_slice(account.as_bytes());
         let mut actual = Vec::with_capacity(128);
@@ -1496,10 +1721,10 @@ mod tests {
         )
         .unwrap();
         assert_ne!(without_bytes, with_bytes);
-        assert!(with_bytes.starts_with(&12u32.to_le_bytes()));
+        assert!(with_bytes.starts_with(SigningLayout::Slippage.prefix()));
         assert_eq!(
             with_bytes.len(),
-            without_bytes.len() + std::mem::size_of::<u64>()
+            without_bytes.len() + SigningLayout::Slippage.prefix().len() + 2 + 8
         );
     }
 
@@ -1513,7 +1738,11 @@ mod tests {
             &mut out,
         )
         .unwrap();
-        u32::from_le_bytes(out[12..16].try_into().unwrap())
+        let offset = required_layout(&action_to_tx_actions(action).unwrap())
+            .prefix()
+            .len()
+            + 8;
+        u32::from_le_bytes(out[offset..offset + 4].try_into().unwrap())
     }
 
     fn make_liq_config() -> LiquidatorConfig {
@@ -1567,24 +1796,11 @@ mod tests {
         .unwrap();
 
         let expected = hex::decode(
-            "0c00000001000000000000000a0000000100000007000000000000004254432d5553440100a0724e1809000080969800000000000000000000000001000000000000000000000007000000000000004554482d55534400405973070000000000000000d202964900000000070707070707070707070707070707070707070707070707070707070707070703",
+            "01000000000000000a0000000100000007000000000000004254432d5553440100a0724e18090000809698000000000000000000000001000000000000000000000007000000000000004554482d5553440040597307000000000000d202964900000000070707070707070707070707070707070707070707070707070707070707070703",
         )
         .unwrap();
 
         assert_eq!(actual, expected);
-        assert_eq!(u32::from_le_bytes(actual[0..4].try_into().unwrap()), 12);
-        assert_eq!(u64::from_le_bytes(actual[4..12].try_into().unwrap()), 1);
-        assert_eq!(u32::from_le_bytes(actual[12..16].try_into().unwrap()), 10);
-        assert_eq!(u32::from_le_bytes(actual[16..20].try_into().unwrap()), 1);
-        assert_eq!(u64::from_le_bytes(actual[59..67].try_into().unwrap()), 1);
-        assert_eq!(u32::from_le_bytes(actual[67..71].try_into().unwrap()), 0);
-        assert_eq!(
-            u64::from_le_bytes(actual[99..107].try_into().unwrap()),
-            1_234_567_890
-        );
-        assert_eq!(&actual[107..139], &[7u8; 32]);
-        assert_eq!(actual[139], SignatureDomain::Devnet as u8);
-
         let mut prepared_trigger = Vec::new();
         let mut prepared_consequent = Vec::new();
         serialize_for_sdk_signing(
@@ -1610,12 +1826,11 @@ mod tests {
         let trigger_action_end = prepared_trigger.len() - 41;
         let consequent_action_end = prepared_consequent.len() - 41;
         let mut bulkx_reference = Vec::new();
-        bulkx_reference.extend_from_slice(&12u32.to_le_bytes());
         bulkx_reference.extend_from_slice(&1u64.to_le_bytes());
         bulkx_reference.extend_from_slice(&10u32.to_le_bytes());
-        bulkx_reference.extend_from_slice(&prepared_trigger[12..trigger_action_end]);
+        bulkx_reference.extend_from_slice(&prepared_trigger[8..trigger_action_end]);
         bulkx_reference.extend_from_slice(&1u64.to_le_bytes());
-        bulkx_reference.extend_from_slice(&prepared_consequent[12..consequent_action_end]);
+        bulkx_reference.extend_from_slice(&prepared_consequent[8..consequent_action_end]);
         bulkx_reference.extend_from_slice(&prepared_trigger[trigger_action_end..]);
 
         assert_eq!(actual, bulkx_reference);
@@ -1663,45 +1878,47 @@ mod tests {
         serialize_for_sdk_signing(&action, SignatureDomain::Devnet, 42, &account, &mut out)
             .unwrap();
 
-        assert_eq!(out.len(), 306);
+        let out = out
+            .strip_prefix(SigningLayout::LiquidatorConfig.prefix())
+            .unwrap();
+        assert_eq!(out.len(), 302);
 
         let f64_at = |o: usize| f64::from_le_bytes(out[o..o + 8].try_into().unwrap());
         let u64_at = |o: usize| u64::from_le_bytes(out[o..o + 8].try_into().unwrap());
 
-        assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 12);
-        assert_eq!(u64_at(4), 1);
-        assert_eq!(f64_at(16), 15e6);
-        assert_eq!(f64_at(24), 0.5);
-        assert_eq!(f64_at(32), 0.0);
-        assert_eq!(f64_at(40), 0.25);
-        assert_eq!(f64_at(48), 2.0);
-        assert_eq!(out[56], 1);
-        assert_eq!(u64_at(57), 2);
+        assert_eq!(u64_at(0), 1);
+        assert_eq!(f64_at(12), 15e6);
+        assert_eq!(f64_at(20), 0.5);
+        assert_eq!(f64_at(28), 0.0);
+        assert_eq!(f64_at(36), 0.25);
+        assert_eq!(f64_at(44), 2.0);
+        assert_eq!(out[52], 1);
+        assert_eq!(u64_at(53), 2);
 
-        assert_eq!(u64_at(65), 7);
-        assert_eq!(&out[73..80], b"BTC-USD");
-        assert_eq!(u32::from_le_bytes(out[80..84].try_into().unwrap()), 2);
-        assert_eq!(u64_at(84), 90);
-        assert_eq!(f64_at(92), 10e6);
-        assert_eq!(f64_at(100), 50.0);
-        assert_eq!(f64_at(108), 0.25);
-        assert_eq!(f64_at(116), 5.0);
-        assert_eq!(f64_at(124), 1.0);
-        assert_eq!(u64_at(132), 0);
-        assert_eq!(f64_at(140), 100.0);
-        assert_eq!(f64_at(148), 0.0);
-        assert_eq!(f64_at(156), 0.0);
-        assert_eq!(out[164], 1);
+        assert_eq!(u64_at(61), 7);
+        assert_eq!(&out[69..76], b"BTC-USD");
+        assert_eq!(u32::from_le_bytes(out[76..80].try_into().unwrap()), 2);
+        assert_eq!(u64_at(80), 90);
+        assert_eq!(f64_at(88), 10e6);
+        assert_eq!(f64_at(96), 50.0);
+        assert_eq!(f64_at(104), 0.25);
+        assert_eq!(f64_at(112), 5.0);
+        assert_eq!(f64_at(120), 1.0);
+        assert_eq!(u64_at(128), 0);
+        assert_eq!(f64_at(136), 100.0);
+        assert_eq!(f64_at(144), 0.0);
+        assert_eq!(f64_at(152), 0.0);
+        assert_eq!(out[160], 1);
 
-        assert_eq!(&out[173..180], b"ETH-USD");
-        assert_eq!(u32::from_le_bytes(out[180..184].try_into().unwrap()), 0);
-        assert_eq!(u64_at(184), 60);
-        assert_eq!(f64_at(192), 5e6);
-        assert_eq!(out[264], 0);
+        assert_eq!(&out[169..176], b"ETH-USD");
+        assert_eq!(u32::from_le_bytes(out[176..180].try_into().unwrap()), 0);
+        assert_eq!(u64_at(180), 60);
+        assert_eq!(f64_at(188), 5e6);
+        assert_eq!(out[260], 0);
 
-        assert_eq!(u64_at(265), 42);
-        assert_eq!(&out[273..305], account.as_bytes());
-        assert_eq!(out[305], SignatureDomain::Devnet as u8);
+        assert_eq!(u64_at(261), 42);
+        assert_eq!(&out[269..301], account.as_bytes());
+        assert_eq!(out[301], SignatureDomain::Devnet as u8);
     }
 
     #[test]
@@ -1719,7 +1936,7 @@ mod tests {
 
         assert_eq!(
             signed.signature,
-            "78nd5fyUJxv1HmLwtR2sDXz2y57KVZ8EsmaayDqQSCkJbqQd8z4B1SKvGrj94dCB5hCpUSUkR1T7DTGrm2jxT5c"
+            "3ZC9jyza1ERQ3eC2hSzVMrFMqgrkjWHb5KaXrwQ8TPJL1UZa3t4VzU1ZSYGpXc9rKaCSw7qEKLFD3PiXti1gYPDt"
         );
     }
 
@@ -1759,7 +1976,7 @@ mod tests {
     }
 
     #[test]
-    fn builder_code_uses_v12_signing_and_preserves_order_hash() {
+    fn builder_code_selects_schema_three_and_preserves_order_hash() {
         let account = Pubkey::from_bytes([3u8; 32]);
         let recipient = Pubkey::from_bytes([4u8; 32]);
         let plain = OrderItem::Order(Order::limit(
@@ -1800,7 +2017,7 @@ mod tests {
         .unwrap();
 
         assert_ne!(plain_bytes, commissioned_bytes);
-        assert!(commissioned_bytes.starts_with(&12u32.to_le_bytes()));
+        assert!(commissioned_bytes.starts_with(SigningLayout::BuilderCodes.prefix()));
         assert_eq!(
             compute_order_item_id_with_seqno(&plain, 0, 9, &account, &mut scratch),
             compute_order_item_id_with_seqno(&commissioned, 0, 9, &account, &mut scratch)
@@ -1808,7 +2025,7 @@ mod tests {
     }
 
     #[test]
-    fn conditional_builder_code_uses_v12_and_binds_the_conditional() {
+    fn conditional_builder_code_uses_schema_four_and_binds_the_conditional() {
         let account = Pubkey::from_bytes([3u8; 32]);
         let recipient = Pubkey::from_bytes([4u8; 32]);
         let plain = Stop {
@@ -1844,8 +2061,8 @@ mod tests {
             &mut builder_bytes,
         )
         .unwrap();
-        assert!(plain_bytes.starts_with(&12u32.to_le_bytes()));
-        assert!(builder_bytes.starts_with(&12u32.to_le_bytes()));
+        assert!(plain_bytes.starts_with(SigningLayout::Conditional.prefix()));
+        assert!(builder_bytes.starts_with(SigningLayout::Conditional.prefix()));
         assert_ne!(plain_bytes, builder_bytes);
     }
 }
